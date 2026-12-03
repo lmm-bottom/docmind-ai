@@ -1,0 +1,28 @@
+services:
+  db:
+    # pgvector 官方镜像，基于 PostgreSQL 16，已预装 vector 扩展
+    image: pgvector/pgvector:pg16
+    container_name: docmind-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: docmind
+      POSTGRES_USER: docmind
+      POSTGRES_PASSWORD: docmind_secret
+
+    ports:
+      # 宿主机 5432 -> 容器 5432
+      - "5432:5432"
+
+    volumes:
+      # 数据持久化：容器删了数据还在
+      - pgdata:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docmind -d docmind"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

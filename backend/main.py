@@ -1,10 +1,18 @@
+import os
+
+from dotenv import load_dotenv
+
+# 必须在导入 db / routers 之前加载，db.py 在 import 时读取 DATABASE_URL
+load_dotenv()
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from openai import AsyncOpenAI
-from pydantic import BaseModel
+from sqlalchemy import text
 
-app = FastAPI()
+from db import engine
+from routers import chat, documents, knowledge_bases
+
+app = FastAPI(title="DocMind AI", version="0.2.0")
 
 # 解决前后端端口不同导致的跨域报错
 app.add_middleware(
@@ -14,27 +22,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 如果用通义千问，把 base_url 改成 "https://dashscope.aliyuncs.com/compatible-mode/v1"，model 改成 "qwen-plus"
-client = AsyncOpenAI(
-    api_key="sk-5e352457e6ec47be9d0eb6b76bf003af",
-    base_url="https://api.deepseek.com/v1",
-)
+app.include_router(chat.router)
+app.include_router(knowledge_bases.router)
+app.include_router(documents.router)
 
-class ChatRequest(BaseModel):
-    message: str
 
-@app.post("/api/chat")
-async def chat(req: ChatRequest):
-    async def generate():
-        stream = await client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": req.message}],
-            stream=True,
-        )
-        async for chunk in stream:
-            content = chunk.choices[0].delta.content
-            if content:
-                yield f"data: {content}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(generate(), media_type="text/event-stream")
+@app.get("/api/health", tags=["health"])
+async def health():
+    """探活：顺便确认数据库连接可用"""
+    async with engine.connect() as conn:
+        version = (await conn.execute(text("select version()"))).scalar()
+    return {
+        "status": "ok",
+        "app_port": os.getenv("APP_PORT", "8000"),
+        "database": version,
+    }
