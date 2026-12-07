@@ -11,7 +11,18 @@ const router = createRouter({
       meta: { title: '智能问答' },
     },
     {
-      // 占位页：后续扩展功能时可在此新增路由
+      path: '/kb',
+      name: 'kb-list',
+      component: () => import('../views/KnowledgeBaseView.vue'),
+      meta: { title: '知识库' },
+    },
+    {
+      path: '/kb/:id',
+      name: 'kb-documents',
+      component: () => import('../views/DocumentView.vue'),
+      meta: { title: '文档管理' },
+    },
+    {
       path: '/about',
       name: 'about',
       component: () => import('../views/AboutView.vue'),

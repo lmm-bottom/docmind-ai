@@ -1,9 +1,9 @@
 /**
- * SSE 流式对话封装
- * - 使用 fetch + ReadableStream 读取 text/event-stream
- * - 通过 AbortController 支持“停止生成”
- * - 逐行解析 data: 事件，识别 [DONE] 结束标识
+ * 对话相关接口封装
+ * - 会话管理：增删改查走普通 JSON 请求
+ * - 流式对话：fetch + ReadableStream 读取 text/event-stream，支持中断
  */
+import { request, jsonBody } from './request'
 
 export interface ChatCallbacks {
   /** 收到一段增量文本 */
@@ -14,24 +14,68 @@ export interface ChatCallbacks {
   onError: (err: Error) => void
 }
 
+export interface ChatSession {
+  id: number
+  user_id: number
+  kb_id: number | null
+  title: string | null
+  created_at: string
+}
+
+export interface ChatMessage {
+  id: number
+  session_id: number
+  role: string
+  content: string
+  citations: unknown[] | null
+  created_at: string
+}
+
+// ---------- 会话管理 ----------
+
+export function listChatSessions(): Promise<ChatSession[]> {
+  return request<ChatSession[]>('/api/chat/sessions')
+}
+
+export function createChatSession(
+  data: { user_id?: number; kb_id?: number | null; title?: string } = {},
+): Promise<ChatSession> {
+  return request<ChatSession>('/api/chat/sessions', {
+    method: 'POST',
+    ...jsonBody(data),
+  })
+}
+
+export function listChatMessages(sessionId: number): Promise<ChatMessage[]> {
+  return request<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`)
+}
+
+// ---------- 流式对话 ----------
+
 /**
  * 发起流式聊天请求
  * @param message 用户输入
  * @param signal AbortController 的 signal，用于中断
  * @param callbacks 回调集合
+ * @param ctx 可选的会话 ID 与知识库 ID（带上才会落库 / 声明检索范围）
  */
 export async function streamChat(
   message: string,
   signal: AbortSignal,
   callbacks: ChatCallbacks,
+  ctx: { sessionId?: number | null; kbId?: number | null } = {},
 ): Promise<void> {
   const { onDelta, onDone, onError } = callbacks
+
+  const body: Record<string, unknown> = { message }
+  if (ctx.sessionId != null) body.session_id = ctx.sessionId
+  if (ctx.kbId != null) body.kb_id = ctx.kbId
 
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify(body),
       signal,
     })
 

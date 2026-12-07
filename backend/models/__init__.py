@@ -14,6 +14,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from config import EMBEDDING_DIM
+
 
 class Base(DeclarativeBase):
     pass
@@ -68,8 +70,10 @@ class DocChunk(Base):
     kb_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False, index=True)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    # pgvector 向量列，阶段二可空（先用关键词检索），阶段三填入 embedding
-    embedding: Mapped[list[float] | None] = mapped_column(Vector, nullable=True)
+    # pgvector 向量列，维度由 EMBEDDING_DIM 决定（当前 text-embedding-v4 = 1024）
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(EMBEDDING_DIM), nullable=True
+    )
 
 
 class ChatSession(Base):

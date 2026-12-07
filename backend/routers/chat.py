@@ -1,4 +1,5 @@
-"""对话接口：SSE 流式 + 会话/消息持久化"""
+"""对话接口：SSE 流式 + 知识库检索增强 + 会话/消息持久化"""
+import logging
 import os
 from datetime import datetime
 
@@ -9,8 +10,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import RAG_HISTORY_TURNS
 from db import AsyncSessionLocal, get_db
 from models import ChatMessage, ChatSession, KnowledgeBase, User
+from services.embeddings import EmbeddingError
+from services.prompt import build_messages, citations_from_hits
+from services.retrieval import retrieve
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -18,6 +25,8 @@ client = AsyncOpenAI(
     api_key=os.getenv("DEEPSEEK_API_KEY", ""),
     base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
 )
+
+NO_ANSWER = "根据当前知识库中的内容，无法回答这个问题。"
 
 
 # ---------- 请求 / 响应模型 ----------
@@ -60,11 +69,21 @@ class ChatMessageOut(BaseModel):
 # ---------- 持久化辅助 ----------
 
 
-async def _append_message(session_id: int, role: str, content: str) -> None:
+async def _append_message(
+    session_id: int,
+    role: str,
+    content: str,
+    citations: list | None = None,
+) -> None:
     """流式响应期间不能复用请求级 session，这里单独开一个会话写库。"""
     async with AsyncSessionLocal() as session:
         session.add(
-            ChatMessage(session_id=session_id, role=role, content=content)
+            ChatMessage(
+                session_id=session_id,
+                role=role,
+                content=content,
+                citations=citations,
+            )
         )
         # 首条用户消息自动作为会话标题
         if role == "user":
@@ -72,6 +91,24 @@ async def _append_message(session_id: int, role: str, content: str) -> None:
             if chat_session is not None and not chat_session.title:
                 chat_session.title = content[:50]
         await session.commit()
+
+
+async def _load_history(
+    db: AsyncSession, session_id: int, turns: int
+) -> list[dict]:
+    """取最近 N 轮对话作为上下文（不含本轮）。"""
+    stmt = (
+        select(ChatMessage)
+        .where(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.id.desc())
+        .limit(turns * 2)
+    )
+    messages = (await db.execute(stmt)).scalars().all()
+    return [
+        {"role": msg.role, "content": msg.content}
+        for msg in reversed(messages)
+        if msg.content
+    ]
 
 
 # ---------- 会话管理 ----------
@@ -127,22 +164,65 @@ async def list_chat_messages(session_id: int, db: AsyncSession = Depends(get_db)
 
 @router.post("/chat")
 async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
-    # 先校验外键，避免流开始后才报错
-    if req.session_id is not None and await db.get(ChatSession, req.session_id) is None:
-        raise HTTPException(status_code=404, detail="会话不存在")
-    if req.kb_id is not None and await db.get(KnowledgeBase, req.kb_id) is None:
+    # 1. 校验会话，并确定使用哪个知识库
+    chat_session: ChatSession | None = None
+    if req.session_id is not None:
+        chat_session = await db.get(ChatSession, req.session_id)
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+    kb_id = req.kb_id if req.kb_id is not None else (
+        chat_session.kb_id if chat_session is not None else None
+    )
+    if kb_id is not None and await db.get(KnowledgeBase, kb_id) is None:
         raise HTTPException(status_code=404, detail="知识库不存在")
 
-    # 请求级 session 在返回 StreamingResponse 前就关闭，用户消息先落库
+    # 2. 先取历史（必须在写入本轮用户消息之前）
+    history = (
+        await _load_history(db, req.session_id, RAG_HISTORY_TURNS)
+        if req.session_id is not None
+        else []
+    )
+
+    # 3. 命中知识库时做向量检索；检索失败直接报错，不静默降级
+    hits = []
+    if kb_id is not None:
+        try:
+            hits = await retrieve(db, kb_id, req.message)
+        except EmbeddingError as exc:
+            logger.exception("知识库 %s 检索失败", kb_id)
+            raise HTTPException(
+                status_code=503, detail="向量检索暂不可用，请稍后重试"
+            ) from exc
+
+    citations = citations_from_hits(hits)
+
+    # 4. 用户消息先落库（请求级 session 在流开始前会关闭）
     if req.session_id is not None:
         await _append_message(req.session_id, "user", req.message)
+
+    # 5. 没有命中：固定话术，不调用大模型
+    if kb_id is not None and not hits:
+        if req.session_id is not None:
+            await _append_message(
+                req.session_id, "assistant", NO_ANSWER, citations=[]
+            )
+
+        async def no_hit_stream():
+            yield f"data: {NO_ANSWER}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(no_hit_stream(), media_type="text/event-stream")
+
+    # 6. 正常流式回答
+    messages = build_messages(req.message, hits, history)
 
     async def generate():
         parts: list[str] = []
         try:
             stream = await client.chat.completions.create(
                 model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-                messages=[{"role": "user", "content": req.message}],
+                messages=messages,
                 stream=True,
             )
             async for chunk in stream:
@@ -154,6 +234,11 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
         finally:
             # 无论正常结束还是客户端中断，都把已生成的部分存下来
             if req.session_id is not None and parts:
-                await _append_message(req.session_id, "assistant", "".join(parts))
+                await _append_message(
+                    req.session_id,
+                    "assistant",
+                    "".join(parts),
+                    citations=citations or None,
+                )
 
     return StreamingResponse(generate(), media_type="text/event-stream")

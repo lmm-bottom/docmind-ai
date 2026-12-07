@@ -11,6 +11,7 @@ import { RouterLink, RouterView } from 'vue-router'
       </div>
       <nav>
         <RouterLink to="/">智能问答</RouterLink>
+        <RouterLink to="/kb">知识库</RouterLink>
         <RouterLink to="/about">关于</RouterLink>
       </nav>
     </header>

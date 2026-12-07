@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { ref, nextTick, watch } from 'vue'
+import { ref, nextTick, watch, onMounted } from 'vue'
 import { useChatStore } from '@/stores/chat'
+import { listKnowledgeBases, type KnowledgeBase } from '@/api/knowledgeBase'
+import { ElMessage } from 'element-plus'
 
 const chat = useChatStore()
 const input = ref('')
 const scrollRef = ref<HTMLElement | null>(null)
+const kbList = ref<KnowledgeBase[]>([])
 
 async function send() {
   const text = input.value.trim()
@@ -19,7 +22,27 @@ function stop() {
 }
 
 async function clear() {
-  chat.clear()
+  await chat.newSession(chat.selectedKbId)
+}
+
+/** 切换知识库：开一个新会话绑定该库 */
+async function onKbChange(kbId: number | null) {
+  chat.selectedKbId = kbId
+  try {
+    await chat.newSession(kbId)
+  } catch (err) {
+    ElMessage.error(`新建会话失败: ${(err as Error).message}`)
+  }
+}
+
+/** 切换历史会话 */
+async function onSessionChange(sessionId: number | null) {
+  try {
+    await chat.selectSession(sessionId)
+    scrollToBottom()
+  } catch (err) {
+    ElMessage.error(`加载会话失败: ${(err as Error).message}`)
+  }
 }
 
 function scrollToBottom() {
@@ -35,6 +58,15 @@ watch(
   () => chat.messages.map((m) => m.content).join(''),
   scrollToBottom,
 )
+
+onMounted(async () => {
+  try {
+    const [kbs] = await Promise.all([listKnowledgeBases(), chat.loadSessions()])
+    kbList.value = kbs
+  } catch (err) {
+    ElMessage.error(`加载知识库失败: ${(err as Error).message}`)
+  }
+})
 </script>
 
 <template>
@@ -43,15 +75,47 @@ watch(
       <template #header>
         <div class="card-header">
           <span>DocMind AI · 智能问答</span>
-          <el-button size="small" @click="clear" :disabled="chat.isGenerating || !chat.messages.length">
-            清空对话
-          </el-button>
+          <div class="header-tools">
+            <el-select
+              :model-value="chat.selectedKbId"
+              placeholder="全部知识库"
+              clearable
+              size="small"
+              class="kb-select"
+              @change="onKbChange"
+            >
+              <el-option
+                v-for="kb in kbList"
+                :key="kb.id"
+                :label="kb.name"
+                :value="kb.id"
+              />
+            </el-select>
+            <el-select
+              :model-value="chat.currentSessionId"
+              placeholder="新对话"
+              clearable
+              size="small"
+              class="session-select"
+              @change="onSessionChange"
+            >
+              <el-option
+                v-for="s in chat.sessions"
+                :key="s.id"
+                :label="s.title || `会话 #${s.id}`"
+                :value="s.id"
+              />
+            </el-select>
+            <el-button size="small" @click="clear" :disabled="chat.isGenerating">
+              新对话
+            </el-button>
+          </div>
         </div>
       </template>
 
       <div ref="scrollRef" class="messages">
         <div v-if="!chat.messages.length" class="empty-hint">
-          <el-empty description="输入一个问题开始对话" />
+          <el-empty description="输入一个问题开始对话（可先选知识库）" />
         </div>
 
         <div
@@ -112,7 +176,7 @@ watch(
 
 .chat-card {
   width: 100%;
-  max-width: 800px;
+  max-width: 860px;
   display: flex;
   flex-direction: column;
 }
@@ -122,6 +186,21 @@ watch(
   justify-content: space-between;
   align-items: center;
   font-weight: 500;
+  gap: 12px;
+}
+
+.header-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-select {
+  width: 150px;
+}
+
+.session-select {
+  width: 160px;
 }
 
 .messages {
