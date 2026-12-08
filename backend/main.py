@@ -10,9 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from db import engine
+from errors import register_exception_handlers
 from routers import chat, documents, knowledge_bases
 
 app = FastAPI(title="DocMind AI", version="0.2.0")
+
+# 统一错误响应体：{"error_code", "error_message"}，状态码保持语义化
+register_exception_handlers(app)
 
 # 解决前后端端口不同导致的跨域报错
 app.add_middleware(

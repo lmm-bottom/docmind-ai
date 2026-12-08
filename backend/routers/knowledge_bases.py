@@ -1,13 +1,15 @@
 """知识库 CRUD 接口"""
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import get_db
-from models import KnowledgeBase, User
+from errors import BizError
+from models import Document, KnowledgeBase, User
+from routers.documents import DocumentOut
 
 router = APIRouter(prefix="/api/knowledge-bases", tags=["knowledge-bases"])
 
@@ -37,10 +39,16 @@ class KnowledgeBaseOut(BaseModel):
     created_at: datetime
 
 
+class KnowledgeBaseDetailOut(KnowledgeBaseOut):
+    """知识库详情：附带该库的文档列表，供文档管理页一次加载。"""
+
+    List: list[DocumentOut] = Field(default_factory=list)
+
+
 async def _get_or_404(db: AsyncSession, kb_id: int) -> KnowledgeBase:
     kb = await db.get(KnowledgeBase, kb_id)
     if kb is None:
-        raise HTTPException(status_code=404, detail="知识库不存在")
+        raise BizError("知识库不存在", status_code=404)
     return kb
 
 
@@ -51,7 +59,7 @@ async def create_knowledge_base(
 ):
     owner = await db.get(User, payload.owner_id)
     if owner is None:
-        raise HTTPException(status_code=400, detail="owner_id 对应的用户不存在")
+        raise BizError("owner_id 对应的用户不存在", status_code=400)
 
     kb = KnowledgeBase(
         owner_id=payload.owner_id,
@@ -77,9 +85,23 @@ async def list_knowledge_bases(
     return result.scalars().all()
 
 
-@router.get("/{kb_id}", response_model=KnowledgeBaseOut)
+@router.get("/{kb_id}", response_model=KnowledgeBaseDetailOut)
 async def get_knowledge_base(kb_id: int, db: AsyncSession = Depends(get_db)):
-    return await _get_or_404(db, kb_id)
+    kb = await _get_or_404(db, kb_id)
+    result = await db.execute(
+        select(Document)
+        .where(Document.kb_id == kb_id)
+        .order_by(Document.id.desc())
+    )
+    return KnowledgeBaseDetailOut(
+        id=kb.id,
+        owner_id=kb.owner_id,
+        name=kb.name,
+        description=kb.description,
+        is_public=kb.is_public,
+        created_at=kb.created_at,
+        List=result.scalars().all(),
+    )
 
 
 @router.patch("/{kb_id}", response_model=KnowledgeBaseOut)

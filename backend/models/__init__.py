@@ -46,7 +46,7 @@ class KnowledgeBase(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
-
+# timezone=True启用时区支持
 class Document(Base):
     __tablename__ = "documents"
 
@@ -58,7 +58,7 @@ class Document(Base):
     error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False 
     )
 
 
@@ -97,6 +97,9 @@ class ChatMessage(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     # 引用来源片段列表，JSONB 存结构化数据
     citations: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # 消息附带的结构化数据快照，例如文档列表 {"doc_list": {...}}
+    # 存快照而非实时重查：历史消息应忠实记录当时的结果
+    attachments: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

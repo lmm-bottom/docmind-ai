@@ -24,8 +24,8 @@ async function load() {
   loading.value = true
   try {
     list.value = await listKnowledgeBases()
-  } catch (err) {
-    ElMessage.error(`加载失败: ${(err as Error).message}`)
+  } catch {
+    // 请求层已统一弹窗，这里只恢复 loading
   } finally {
     loading.value = false
   }
@@ -73,8 +73,8 @@ async function submit() {
     }
     dialogVisible.value = false
     await load()
-  } catch (err) {
-    ElMessage.error(`操作失败: ${(err as Error).message}`)
+  } catch {
+    // 请求层已统一弹窗，弹窗保持打开方便用户重试
   }
 }
 
@@ -88,11 +88,8 @@ async function remove(kb: KnowledgeBase) {
     await deleteKnowledgeBase(kb.id)
     ElMessage.success('已删除')
     await load()
-  } catch (err) {
-    // 用户点取消时 ElMessageBox 会 reject，不当成错误提示
-    if ((err as string) !== 'cancel' && (err as Error).message !== 'cancel') {
-      ElMessage.error(`删除失败: ${(err as Error).message}`)
-    }
+  } catch {
+    // 点取消或请求失败：取消无提示，失败已由请求层统一弹窗
   }
 }
 

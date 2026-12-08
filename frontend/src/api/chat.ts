@@ -3,11 +3,14 @@
  * - 会话管理：增删改查走普通 JSON 请求
  * - 流式对话：fetch + ReadableStream 读取 text/event-stream，支持中断
  */
-import { request, jsonBody } from './request'
+import { ElMessage } from 'element-plus'
+import { request, jsonBody, toApiError } from './request'
 
 export interface ChatCallbacks {
   /** 收到一段增量文本 */
   onDelta: (text: string) => void
+  /** 收到结构化事件（文档列表 / 需要选择知识库 / 引用来源） */
+  onEvent?: (event: string, payload: unknown) => void
   /** 流结束 */
   onDone: () => void
   /** 出错（含用户主动中断） */
@@ -22,12 +25,28 @@ export interface ChatSession {
   created_at: string
 }
 
+/** 引用来源片段，对应后端 services/prompt.py 的 citations_from_hits */
+export interface Citation {
+  /** 与回答正文里的 [n] 标号对应 */
+  index: number
+  chunk_id: number
+  doc_id: number
+  filename: string
+  chunk_index: number
+  /** 向量相似度，0~1 */
+  score: number
+  /** 片段内容前 200 字 */
+  snippet: string
+}
+
 export interface ChatMessage {
   id: number
   session_id: number
   role: string
   content: string
-  citations: unknown[] | null
+  citations: Citation[] | null
+  /** 结构化数据快照，例如 { doc_list: {...} } */
+  attachments: Record<string, unknown> | null
   created_at: string
 }
 
@@ -65,7 +84,7 @@ export async function streamChat(
   callbacks: ChatCallbacks,
   ctx: { sessionId?: number | null; kbId?: number | null } = {},
 ): Promise<void> {
-  const { onDelta, onDone, onError } = callbacks
+  const { onDelta, onEvent, onDone, onError } = callbacks
 
   const body: Record<string, unknown> = { message }
   if (ctx.sessionId != null) body.session_id = ctx.sessionId
@@ -80,7 +99,16 @@ export async function streamChat(
     })
 
     if (!response.ok) {
-      throw new Error(`请求失败: HTTP ${response.status}`)
+      // 流式接口同样返回统一错误体 { error_code, error_message }
+      let errorBody: unknown = null
+      try {
+        errorBody = await response.json()
+      } catch {
+        // 不是 JSON，用默认文案
+      }
+      const error = toApiError(response.status, errorBody)
+      ElMessage.error(error.message)
+      throw error
     }
     if (!response.body) {
       throw new Error('响应没有 body，无法读取流')
@@ -102,9 +130,8 @@ export async function streamChat(
       buffer = lines.pop() ?? ''
 
       for (const block of lines) {
-        const dataLine = block
-          .split('\n')
-          .find((line) => line.startsWith('data:'))
+        const blockLines = block.split('\n')
+        const dataLine = blockLines.find((line) => line.startsWith('data:'))
         if (!dataLine) continue
 
         const data = dataLine.slice(5).trim()
@@ -112,6 +139,19 @@ export async function streamChat(
           onDone()
           return
         }
+
+        // 带 event: 行的是结构化事件，否则是普通文本增量
+        const eventLine = blockLines.find((line) => line.startsWith('event:'))
+        if (eventLine) {
+          const name = eventLine.slice(6).trim()
+          try {
+            onEvent?.(name, JSON.parse(data))
+          } catch {
+            // 事件体不是合法 JSON，忽略该帧
+          }
+          continue
+        }
+
         onDelta(data)
       }
     }

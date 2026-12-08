@@ -1,30 +1,87 @@
-/** 统一请求封装：自动解包后端 detail 错误信息，处理 204 空响应 */
+/**
+ * 统一请求封装
+ * - 后端错误响应体统一为 { error_code, error_message }，这里统一弹顶部轻提示
+ * - 业务页面不要再自己 ElMessage.error，避免重复弹窗
+ */
+import { ElMessage } from 'element-plus'
 
 export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public code = 1,
   ) {
     super(message)
     this.name = 'ApiError'
   }
 }
 
-export async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, options)
-  if (!response.ok) {
-    let detail = `HTTP ${response.status}`
-    try {
-      const body = await response.json()
-      if (typeof body.detail === 'string') detail = body.detail
-      else if (body.detail) detail = JSON.stringify(body.detail)
-    } catch {
-      // 响应体不是 JSON，保留默认状态码信息
-    }
-    throw new ApiError(response.status, detail)
+/** 从后端响应体里取出可读错误文案 */
+function pickErrorMessage(body: unknown, fallback: string): string {
+  if (body && typeof body === 'object') {
+    const data = body as Record<string, unknown>
+    if (typeof data.error_message === 'string' && data.error_message) return data.error_message
+    if (typeof data.detail === 'string' && data.detail) return data.detail
   }
+  return fallback
+}
+
+/** 把后端错误响应体转成 ApiError（不弹窗，弹窗由调用方决定） */
+export function toApiError(status: number, body: unknown): ApiError {
+  return new ApiError(status, pickErrorMessage(body, `请求失败（HTTP ${status}）`))
+}
+
+export interface RequestConfig {
+  /**
+   * 静默模式：出错时不弹统一提示，只抛 ApiError。
+   * 用于轮询等「失败属于预期内」的场景，避免每秒弹一次错误。
+   */
+  silent?: boolean
+}
+
+/** 按配置决定是否弹窗，然后抛出 ApiError */
+function fail(status: number, body: unknown, silent = false): never {
+  const error = toApiError(status, body)
+  if (!silent) ElMessage.error(error.message)
+  throw error
+}
+
+export async function request<T>(
+  url: string,
+  options?: RequestInit,
+  config?: RequestConfig,
+): Promise<T> {
+  const silent = config?.silent === true
+  let response: Response
+  try {
+    response = await fetch(url, options)
+  } catch (err) {
+    // 网络断开、后端未启动等，fetch 本身抛错
+    if (!silent) ElMessage.error('网络异常，请检查后端服务是否已启动')
+    throw err instanceof Error ? err : new Error(String(err))
+  }
+
+  if (!response.ok) {
+    let body: unknown = null
+    try {
+      body = await response.json()
+    } catch {
+      // 响应体不是 JSON，用默认文案
+    }
+    fail(response.status, body, silent)
+  }
+
   if (response.status === 204) return undefined as T
-  return (await response.json()) as T
+
+  const data = (await response.json()) as T
+  // 兼容「HTTP 200 + error_code」的历史格式
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const record = data as Record<string, unknown>
+    if (typeof record.error_code === 'number' && record.error_code !== 0) {
+      fail(response.status, record, silent)
+    }
+  }
+  return data
 }
 
 /** 生成 JSON 请求头与序列化 body，供各 API 复用 */

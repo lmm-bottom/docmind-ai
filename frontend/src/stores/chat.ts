@@ -1,12 +1,23 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { ApiError } from '@/api/request'
 import {
   streamChat,
   listChatSessions,
   createChatSession,
   listChatMessages,
   type ChatSession,
+  type Citation,
 } from '@/api/chat'
+
+export interface DocItem {
+  id: number
+  filename: string
+  status: string
+  chunk_count: number
+  error_msg: string | null
+  created_at: string | null
+}
 
 export interface Message {
   id: number
@@ -14,6 +25,12 @@ export interface Message {
   content: string
   /** 是否正在流式生成 */
   streaming?: boolean
+  /** 需要用户先选知识库：卡片选择框 */
+  kbSelect?: { message: string; prompt: string }
+  /** 文档列表结果 */
+  docList?: { kbId: number; kbName: string; documents: DocItem[]; summary: string }
+  /** RAG 引用来源，index 与正文里的 [n] 标号对应 */
+  citations?: Citation[]
 }
 
 let nextLocalId = 1
@@ -36,7 +53,8 @@ export const useChatStore = defineStore('chat', () => {
   /** 新建会话（可选绑定知识库），并切换到该会话 */
   async function newSession(kbId: number | null = selectedKbId.value) {
     const session = await createChatSession({ kb_id: kbId })
-    await loadSessions()
+    // 创建接口已返回完整对象，直接插到列表最前即可，不必重新拉全量
+    sessions.value.unshift(session)
     currentSessionId.value = session.id
     selectedKbId.value = session.kb_id
     messages.value = []
@@ -53,29 +71,52 @@ export const useChatStore = defineStore('chat', () => {
     const records = await listChatMessages(sessionId)
     messages.value = records
       .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => ({
-        id: nextLocalId++,
-        role: m.role as 'user' | 'assistant',
-        content: m.content,
-      }))
+      .map((m) => {
+        const msg: Message = {
+          id: nextLocalId++,
+          role: m.role as 'user' | 'assistant',
+          content: m.content,
+        }
+        // 还原落库的结构化快照，切会话/刷新后列表不丢
+        const docList = m.attachments?.doc_list as
+          | { kb_id: number; kb_name: string; documents: DocItem[]; summary: string }
+          | undefined
+        if (docList) {
+          msg.docList = {
+            kbId: docList.kb_id,
+            kbName: docList.kb_name,
+            documents: docList.documents ?? [],
+            summary: docList.summary ?? '',
+          }
+        }
+        // 引用来源同样落库，切会话/刷新后仍能看到当时依据了哪些片段
+        if (m.citations?.length) {
+          msg.citations = m.citations
+        }
+        return msg
+      })
     const session = sessions.value.find((s) => s.id === sessionId)
     if (session) selectedKbId.value = session.kb_id
   }
 
   /** 发送用户消息并流式接收回复 */
-  async function send(message: string) {
+  async function send(message: string, options: { appendUser?: boolean } = {}) {
     if (!message.trim() || isGenerating.value) return
+    const { appendUser = true } = options
 
-    // 没有选中会话时，先自动建一个，保证消息能落库
+    // 首次发消息时才真正创建会话（消息需要 session_id 才能落库）。
+    // 进页面、切换知识库都不会走到这里，避免产生空会话。
     if (currentSessionId.value == null) {
       await newSession(selectedKbId.value)
     }
 
-    messages.value.push({
-      id: nextLocalId++,
-      role: 'user',
-      content: message,
-    })
+    if (appendUser) {
+      messages.value.push({
+        id: nextLocalId++,
+        role: 'user',
+        content: message,
+      })
+    }
 
     // 追加一条空的助手消息，后续增量填充
     messages.value.push({
@@ -97,6 +138,27 @@ export const useChatStore = defineStore('chat', () => {
         onDelta(text) {
           assistantMsg.content += text
         },
+        onEvent(name, payload) {
+          const data = payload as Record<string, unknown>
+          if (name === 'kb_select') {
+            assistantMsg.content = String(data.prompt ?? '')
+            assistantMsg.kbSelect = {
+              message: String(data.message ?? message),
+              prompt: String(data.prompt ?? ''),
+            }
+          } else if (name === 'doc_list') {
+            assistantMsg.content = String(data.summary ?? '')
+            assistantMsg.docList = {
+              kbId: Number(data.kb_id),
+              kbName: String(data.kb_name ?? ''),
+              documents: (data.documents as DocItem[]) ?? [],
+              summary: String(data.summary ?? ''),
+            }
+          } else if (name === 'citations') {
+            // 引用先于正文到达，直接挂到消息上即可
+            assistantMsg.citations = (data.citations as Citation[]) ?? []
+          }
+        },
         onDone() {
           assistantMsg.streaming = false
           isGenerating.value = false
@@ -104,7 +166,10 @@ export const useChatStore = defineStore('chat', () => {
         },
         onError(err) {
           assistantMsg.streaming = false
-          assistantMsg.content += `\n[出错了: ${err.message}]`
+          // 请求层已统一弹窗的错误，不再重复写进气泡
+          if (!(err instanceof ApiError)) {
+            assistantMsg.content += `\n[出错了: ${err.message}]`
+          }
           isGenerating.value = false
           controller = null
         },
@@ -112,8 +177,23 @@ export const useChatStore = defineStore('chat', () => {
       { sessionId: currentSessionId.value, kbId: selectedKbId.value },
     )
 
-    // 回复落库后刷新会话列表，标题等信息才会更新
-    await loadSessions()
+    // 标题由后端用首条用户消息生成（见 _append_message，截断 50 字）。
+    // 这里本地同步一份，不必为它再请求一次列表接口。
+    const current = sessions.value.find((s) => s.id === currentSessionId.value)
+    if (current && !current.title) {
+      current.title = message.slice(0, 50)
+    }
+  }
+
+  /**
+   * 用户在卡片里选了知识库：绑定该库并重发原问题。
+   * 不重复追加用户气泡（问题已经显示过了）。
+   */
+  async function chooseKbAndRetry(kbId: number, message: string) {
+    selectedKbId.value = kbId
+    // 会话已绑定旧知识库时需新建，否则 kb_id 不会生效
+    await newSession(kbId)
+    await send(message, { appendUser: false })
   }
 
   /** 停止生成 */
@@ -136,6 +216,7 @@ export const useChatStore = defineStore('chat', () => {
     newSession,
     selectSession,
     send,
+    chooseKbAndRetry,
     stop,
     clear,
   }

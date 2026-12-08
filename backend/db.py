@@ -35,7 +35,13 @@ async def get_db():
 
 
 async def init_db():
-    """建表（Demo 阶段直接用，生产建议用 Alembic 迁移）"""
+    """建表。
+
+    注意：表结构现由 Alembic 管理（backend/alembic），本函数只作兜底。
+    - 已有库：请用 `alembic upgrade head` 应用迁移
+    - 全新库：`alembic upgrade head` 同样能建出全部表
+    - create_all 不会给已存在的表补列，改结构必须写迁移脚本
+    """
     # 先确保 vector 扩展存在，再建表
     async with engine.begin() as conn:
         await conn.exec_driver_sql(

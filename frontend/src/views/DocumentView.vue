@@ -2,13 +2,9 @@
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import {
-  listDocuments,
-  uploadDocument,
-  deleteDocument,
-  type DocumentInfo,
-} from '@/api/knowledgeBase'
+import { uploadDocument, deleteDocument, type DocumentInfo } from '@/api/knowledgeBase'
 import { getKnowledgeBase, type KnowledgeBase } from '@/api/knowledgeBase'
+import { subscribeDocEvents, type DocumentEvent } from '@/api/docEvents'
 
 const route = useRoute()
 const kbId = computed(() => Number(route.params.id))
@@ -20,64 +16,123 @@ const loading = ref(false)
 const uploading = ref(false)
 const uploadRef = ref()
 
-let pollTimer: number | null = null
+/** 本轮并发上传的数量：全部结束后才统一刷新一次知识库详情 */
+let pendingUploads = 0
 
-async function loadKb() {
+/** SSE 订阅句柄 */
+let subscription: { close: () => void } | null = null
+/** SSE 不可用时的降级轮询定时器 */
+let fallbackTimer: number | null = null
+/** 降级轮询间隔：SSE 已断开，只做兜底，不需要高频 */
+const FALLBACK_INTERVAL = 5000
+
+/**
+ * 一次请求同时获取知识库信息和文档列表。
+ * @param showLoading 是否展示表格 loading（仅首次进入时用）
+ * @param silent 静默模式：出错不弹窗，用于后台刷新
+ */
+async function loadDetail(showLoading = false, silent = false) {
+  if (showLoading) loading.value = true
   try {
-    kb.value = await getKnowledgeBase(kbId.value)
+    const detail = await getKnowledgeBase(kbId.value, silent)
+    kb.value = detail
+    docs.value = detail.List
   } catch {
-    kb.value = null
+    // 非静默时请求层已统一弹窗，这里只做状态恢复
+    if (showLoading) {
+      kb.value = null
+      docs.value = []
+    }
+  } finally {
+    if (showLoading) loading.value = false
   }
 }
 
-async function loadDocs() {
-  loading.value = true
-  try {
-    docs.value = await listDocuments(kbId.value)
-  } catch (err) {
-    ElMessage.error(`加载文档失败: ${(err as Error).message}`)
-  } finally {
-    loading.value = false
+/** 把 SSE 事件应用到本地列表，避免重新拉整个列表 */
+function applyEvent(event: DocumentEvent) {
+  if (event.event === 'document.deleted') {
+    docs.value = docs.value.filter((item) => item.id !== event.doc_id)
+    return
   }
+
+  const patch: DocumentInfo = {
+    id: event.doc_id,
+    kb_id: event.kb_id,
+    filename: event.filename ?? '',
+    status: event.status ?? 'processing',
+    error_msg: event.error_msg ?? null,
+    chunk_count: event.chunk_count ?? 0,
+    created_at: event.created_at ?? '',
+  }
+
+  const index = docs.value.findIndex((item) => item.id === event.doc_id)
+  if (index === -1) {
+    // 新文档：插到最前，与后端按 id 倒序保持一致
+    docs.value.unshift(patch)
+  } else {
+    docs.value[index] = patch
+  }
+}
+
+/**
+ * SSE 连接异常：降级为低频轮询兜底。
+ *
+ * 注意：这里不能 close 掉 EventSource —— 浏览器自带断线自动重连，
+ * 一旦主动 close，onOpen 永远不会再触发，页面就永久退化成"只拉一次"。
+ * 因此只启动轮询，连接恢复后由 onOpen 停掉。
+ */
+function startFallbackPolling() {
+  if (fallbackTimer != null) return
+
+  fallbackTimer = window.setInterval(async () => {
+    await loadDetail(false, true)
+    // 不再因为"当前没有处理中的文档"就停轮询：
+    // SSE 断开期间新上传的文档同样需要状态更新，只能等连接恢复后再停。
+  }, FALLBACK_INTERVAL)
+}
+
+function stopFallbackPolling() {
+  if (fallbackTimer != null) {
+    window.clearInterval(fallbackTimer)
+    fallbackTimer = null
+  }
+}
+
+/** 建立 SSE 订阅；连接正常时停掉降级轮询 */
+function connectEvents() {
+  subscription?.close()
+  subscription = subscribeDocEvents(kbId.value, {
+    onEvent: applyEvent,
+    onOpen: () => stopFallbackPolling(),
+    onError: () => startFallbackPolling(),
+  })
 }
 
 /** 自定义上传：直接用封装的 API，便于错误处理 */
 async function handleUpload(options: { file: File }) {
+  pendingUploads += 1
   uploading.value = true
   try {
-    await uploadDocument(kbId.value, options.file)
+    const uploaded = await uploadDocument(kbId.value, options.file)
     ElMessage.success('上传成功，正在后台解析')
-    await loadDocs()
-    ensurePolling()
-  } catch (err) {
-    ElMessage.error(`上传失败: ${(err as Error).message}`)
+    // 正常情况由 SSE 的 created 事件插入；SSE 断开（降级轮询中）时先占位，避免界面无反馈
+    if (fallbackTimer != null) {
+      docs.value.unshift(uploaded)
+    }
+  } catch {
+    // 请求层已统一弹窗
   } finally {
-    uploading.value = false
+    pendingUploads -= 1
+    uploading.value = pendingUploads > 0
+    // 本轮所有上传都结束后，统一刷新一次知识库详情
+    if (pendingUploads === 0) {
+      await loadDetail(false, true)
+    }
   }
 }
 
 function uploadError(err: Error) {
   ElMessage.error(`上传失败: ${err.message}`)
-}
-
-/** 只要列表里还有 processing 的文档，就定时轮询状态 */
-function ensurePolling() {
-  const hasProcessing = docs.value.some((d) => d.status === 'processing')
-  if (hasProcessing && pollTimer == null) {
-    pollTimer = window.setInterval(pollOnce, 1500)
-  } else if (!hasProcessing && pollTimer != null) {
-    window.clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
-
-async function pollOnce() {
-  try {
-    docs.value = await listDocuments(kbId.value)
-    ensurePolling()
-  } catch {
-    // 轮询失败不打断用户，下次继续
-  }
 }
 
 function statusType(status: string): 'success' | 'warning' | 'danger' {
@@ -97,23 +152,30 @@ async function remove(doc: DocumentInfo) {
     await ElMessageBox.confirm(`确定删除文档「${doc.filename}」吗？`, '确认删除', {
       type: 'warning',
     })
+  } catch {
+    // 用户点取消：不做任何事
+    return
+  }
+
+  try {
     await deleteDocument(doc.id)
     ElMessage.success('已删除')
-    await loadDocs()
-  } catch (err) {
-    if ((err as Error).message !== 'cancel') {
-      ElMessage.error(`删除失败: ${(err as Error).message}`)
-    }
+    // 本地先行移除；SSE 的 deleted 事件到达时已不存在，天然幂等
+    docs.value = docs.value.filter((item) => item.id !== doc.id)
+  } catch {
+    // 删除失败：请求层已统一弹窗，列表保持原样
   }
 }
 
 onMounted(async () => {
-  await Promise.all([loadKb(), loadDocs()])
-  ensurePolling()
+  await loadDetail(true)
+  connectEvents()
 })
 
 onUnmounted(() => {
-  if (pollTimer != null) window.clearInterval(pollTimer)
+  subscription?.close()
+  subscription = null
+  stopFallbackPolling()
 })
 </script>
 

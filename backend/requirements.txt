@@ -11,6 +11,9 @@ sqlalchemy[asyncio]>=2.0
 asyncpg>=0.29
 pgvector>=0.3
 
+# 阶段二：数据库迁移
+alembic>=1.13
+
 # 阶段二：文档上传与解析
 python-multipart>=0.0.20
 pypdf>=5.0

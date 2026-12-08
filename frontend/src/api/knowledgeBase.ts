@@ -20,14 +20,28 @@ export interface DocumentInfo {
   created_at: string
 }
 
+/** 知识库详情：一次返回知识库信息和文档列表 */
+export interface KnowledgeBaseDetail extends KnowledgeBase {
+  List: DocumentInfo[]
+}
+
 // ---------- 知识库 ----------
 
 export function listKnowledgeBases(): Promise<KnowledgeBase[]> {
   return request<KnowledgeBase[]>('/api/knowledge-bases')
 }
 
-export function getKnowledgeBase(id: number): Promise<KnowledgeBase> {
-  return request<KnowledgeBase>(`/api/knowledge-bases/${id}`)
+/**
+ * 查询知识库详情（含文档列表 List）。
+ * @param silent 静默模式：出错不弹窗，用于后台轮询
+ */
+export function getKnowledgeBase(
+  id: number,
+  silent = false,
+): Promise<KnowledgeBaseDetail> {
+  return request<KnowledgeBaseDetail>(`/api/knowledge-bases/${id}`, undefined, {
+    silent,
+  })
 }
 
 export function createKnowledgeBase(data: {
@@ -58,12 +72,12 @@ export function deleteKnowledgeBase(id: number): Promise<void> {
 
 // ---------- 文档 ----------
 
-export function listDocuments(kbId: number): Promise<DocumentInfo[]> {
-  return request<DocumentInfo[]>(`/api/knowledge-bases/${kbId}/documents`)
-}
-
-export function getDocument(docId: number): Promise<DocumentInfo> {
-  return request<DocumentInfo>(`/api/documents/${docId}`)
+/**
+ * 查询单篇文档状态。
+ * @param silent 静默模式：出错不弹窗，用于轮询（文档可能已被删除）
+ */
+export function getDocument(docId: number, silent = false): Promise<DocumentInfo> {
+  return request<DocumentInfo>(`/api/documents/${docId}`, undefined, { silent })
 }
 
 /** 上传文档：FormData 由浏览器自动设置 multipart boundary，不要手动写 Content-Type */
