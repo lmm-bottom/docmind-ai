@@ -1,23 +1,29 @@
-"""对话接口：SSE 流式 + 知识库检索增强 + 会话/消息持久化"""
+"""流式对话接口：意图识别 + 知识库检索增强 + SSE 流式回答
+
+与 routers/chat_sessions.py 的分工：
+- 本文件：POST /api/chat（意图识别、向量检索、SSE 推送）
+- chat_sessions.py：会话与消息的持久化管理
+"""
 import json
 import logging
 import os
 import re
-from datetime import datetime
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import RAG_HISTORY_TURNS
 from db import AsyncSessionLocal, get_db
 from errors import BizError
-from models import ChatMessage, ChatSession, Document, KnowledgeBase, User
+from models import ChatMessage, ChatSession, Document, KnowledgeBase
+from services.audit import set_current_user, track_call
 from services.embeddings import EmbeddingError
 from services.prompt import build_messages, citations_from_hits
+from services.query_expand import has_cjk
 from services.retrieval import retrieve
 
 logger = logging.getLogger(__name__)
@@ -29,7 +35,22 @@ client = AsyncOpenAI(
     base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
 )
 
+CHAT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+
+# 无鉴权阶段的兜底用户，与 chat_sessions.create_chat_session 的 user_id 默认值一致
+DEFAULT_USER_ID = 1
+
 NO_ANSWER = "根据当前知识库中的内容，无法回答这个问题。"
+# 英文提问要用英文拒绝，否则中文提问配中文、英文提问配中文会很突兀
+NO_ANSWER_EN = "Based on the current knowledge base, I can't answer this question."
+
+
+def _no_answer_for(message: str) -> str:
+    """按提问语言选拒绝话术。"""
+    return NO_ANSWER if has_cjk(message) else NO_ANSWER_EN
+
+# 未选知识库时的检索/列表范围：跨全部知识库
+ALL_KB_NAME = "全部知识库"
 
 # ---------- 文档列表意图（function calling） ----------
 
@@ -53,8 +74,10 @@ LIST_DOCS_TOOL = {
 }
 
 INTENT_SYSTEM_PROMPT = (
-    "你是意图分类器。判断用户是想看【文件清单】，还是想了解文档【里的内容】。\n"
-    "- 问清单（有哪些文件、文件叫什么、一共几个）→ 调用 list_documents 工具。\n"
+    "你是意图分类器。判断用户是想看【文件清单】，还是想了解文档【里的内容】。"
+    "中英文提问都要判断。\n"
+    "- 问清单（有哪些文件、文件叫什么、一共几个 / list files, how many documents）"
+    "→ 调用 list_documents 工具。\n"
     "- 问内容（文档里有什么信息、某主题有哪些条目、总结/分析文档）→ 不要调用任何工具。\n"
     "注意：'文档里有哪些X' 中 X 是具体事物（如品牌、型号、人名）时，问的是内容，不是清单。"
 )
@@ -84,6 +107,17 @@ INTENT_EXAMPLES: list[dict] = [
          "function": {"name": "list_documents", "arguments": "{}"}}
     ]},
     {"role": "tool", "tool_call_id": "ex2", "content": "ok"},
+
+    # 英文提问同样需要正反例：只给中文示例时，英文"问内容"容易被判成查清单
+    {"role": "user", "content": "What documents are in the knowledge base?"},
+    {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "ex3", "type": "function",
+         "function": {"name": "list_documents", "arguments": "{}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "ex3", "content": "ok"},
+
+    {"role": "user", "content": "What phone brands are in the document?"},
+    {"role": "assistant", "content": "这是询问文档内容，不调用工具。"},
 ]
 
 # 明确的清单问法直接判定，不走模型：既稳定（不受 LLM 随机性影响），也省一次调用。
@@ -96,6 +130,16 @@ _DOC_LIST_PATTERN = re.compile(
     r"|(列一下|列出|列举)\s*.{0,6}(文档|文件|资料)"
 )
 
+# 英文的清单问法。要求「列举动作 + 文档」或「what/how many + 文档」紧邻，
+# 避免把 "What phone brands are in the document?" 这类问内容的问题也拦下来。
+_DOC_LIST_PATTERN_EN = re.compile(
+    r"\b(?:list|show|display|enumerate)\b[^.?!]{0,20}\b(?:documents?|files?)\b"
+    r"|\bhow\s+many\s+(?:documents?|files?)\b"
+    r"|\bwhat\s+(?:documents?|files?)\b"
+    r"|\b(?:documents?|files?)\s+list\b",
+    re.IGNORECASE,
+)
+
 
 def _sse(event: str, payload: dict) -> str:
     """组装带命名事件的 SSE 帧。
@@ -106,7 +150,7 @@ def _sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def _wants_doc_list(message: str) -> bool:
+async def _wants_doc_list(message: str, user_id: int | None = None) -> bool:
     """判断用户是否想看文档列表。
 
     先用正则拦掉明确的清单问法（稳定、省一次模型调用），
@@ -114,20 +158,21 @@ async def _wants_doc_list(message: str) -> bool:
     识别失败（模型不可用等）一律当作「不是」，让请求退回普通问答流程，
     不因为意图识别挂掉而阻塞正常对话。
     """
-    if _DOC_LIST_PATTERN.search(message):
+    if _DOC_LIST_PATTERN.search(message) or _DOC_LIST_PATTERN_EN.search(message):
         return True
 
     try:
-        resp = await client.chat.completions.create(
-            model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-            messages=[
-                {"role": "system", "content": INTENT_SYSTEM_PROMPT},
-                *INTENT_EXAMPLES,
-                {"role": "user", "content": message},
-            ],
-            tools=[LIST_DOCS_TOOL],
-            tool_choice="auto",
-        )
+        async with track_call(model=CHAT_MODEL, user_id=user_id):
+            resp = await client.chat.completions.create(
+                model=CHAT_MODEL,
+                messages=[
+                    {"role": "system", "content": INTENT_SYSTEM_PROMPT},
+                    *INTENT_EXAMPLES,
+                    {"role": "user", "content": message},
+                ],
+                tools=[LIST_DOCS_TOOL],
+                tool_choice="auto",
+            )
     except Exception:  # noqa: BLE001 - 意图识别失败不应影响正常对话
         logger.exception("文档列表意图识别失败，按普通问答处理")
         return False
@@ -136,21 +181,32 @@ async def _wants_doc_list(message: str) -> bool:
     return any(call.function.name == "list_documents" for call in calls)
 
 
-async def _load_documents(db: AsyncSession, kb_id: int) -> list[dict]:
-    """取某知识库的文档列表，字段与 DocumentOut 对齐。"""
-    result = await db.execute(
-        select(Document).where(Document.kb_id == kb_id).order_by(Document.id.desc())
+async def _load_documents(db: AsyncSession, kb_id: int | None) -> list[dict]:
+    """取文档列表，字段与 DocumentOut 对齐。
+
+    kb_id 为 None 时跨全部知识库，额外带上 kb_name 让前端标出所属库。
+    """
+    stmt = (
+        select(Document, KnowledgeBase.name)
+        .join(KnowledgeBase, KnowledgeBase.id == Document.kb_id)
+        .order_by(Document.id.desc())
     )
+    if kb_id is not None:
+        stmt = stmt.where(Document.kb_id == kb_id)
+
+    rows = (await db.execute(stmt)).all()
     return [
         {
             "id": doc.id,
+            "kb_id": doc.kb_id,
+            "kb_name": kb_name,
             "filename": doc.filename,
             "status": doc.status,
             "chunk_count": doc.chunk_count,
             "error_msg": doc.error_msg,
             "created_at": doc.created_at.isoformat() if doc.created_at else None,
         }
-        for doc in result.scalars().all()
+        for doc, kb_name in rows
     ]
 
 
@@ -162,34 +218,6 @@ class ChatRequest(BaseModel):
     # 传了 session_id 才会把本轮问答写入 chat_messages
     session_id: int | None = None
     kb_id: int | None = None
-
-
-class ChatSessionCreate(BaseModel):
-    user_id: int = 1
-    kb_id: int | None = None
-    title: str | None = Field(default=None, max_length=255)
-
-
-class ChatSessionOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    user_id: int
-    kb_id: int | None
-    title: str | None
-    created_at: datetime
-
-
-class ChatMessageOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    session_id: int
-    role: str
-    content: str
-    citations: list | None
-    attachments: dict | None
-    created_at: datetime
 
 
 # ---------- 持久化辅助 ----------
@@ -239,54 +267,6 @@ async def _load_history(
     ]
 
 
-# ---------- 会话管理 ----------
-
-
-@router.post("/chat/sessions", response_model=ChatSessionOut, status_code=201)
-async def create_chat_session(
-    payload: ChatSessionCreate,
-    db: AsyncSession = Depends(get_db),
-):
-    if await db.get(User, payload.user_id) is None:
-        raise BizError("user_id 对应的用户不存在", status_code=400)
-    if payload.kb_id is not None and await db.get(KnowledgeBase, payload.kb_id) is None:
-        raise BizError("kb_id 对应的知识库不存在", status_code=400)
-
-    chat_session = ChatSession(
-        user_id=payload.user_id,
-        kb_id=payload.kb_id,
-        title=payload.title,
-    )
-    db.add(chat_session)
-    await db.commit()
-    await db.refresh(chat_session)
-    return chat_session
-
-
-@router.get("/chat/sessions", response_model=list[ChatSessionOut])
-async def list_chat_sessions(
-    user_id: int | None = None,
-    db: AsyncSession = Depends(get_db),
-):
-    stmt = select(ChatSession).order_by(ChatSession.id.desc())
-    if user_id is not None:
-        stmt = stmt.where(ChatSession.user_id == user_id)
-    result = await db.execute(stmt)
-    return result.scalars().all()
-
-
-@router.get("/chat/sessions/{session_id}/messages", response_model=list[ChatMessageOut])
-async def list_chat_messages(session_id: int, db: AsyncSession = Depends(get_db)):
-    if await db.get(ChatSession, session_id) is None:
-        raise BizError("会话不存在", status_code=404)
-    result = await db.execute(
-        select(ChatMessage)
-        .where(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.id)
-    )
-    return result.scalars().all()
-
-
 # ---------- 流式对话 ----------
 
 
@@ -305,37 +285,38 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
     if kb_id is not None and await db.get(KnowledgeBase, kb_id) is None:
         raise BizError("知识库不存在", status_code=404)
 
-    # 2. 文档列表意图：命中则直接给列表（或让前端弹知识库选择卡片），不走检索与流式回答
-    if await _wants_doc_list(req.message):
+    # 审计归属：有会话取会话的 user_id，否则用兜底演示用户。
+    # 写进 contextvar 后，下游的 embedding 调用也能读到，无需层层传参。
+    user_id = chat_session.user_id if chat_session is not None else DEFAULT_USER_ID
+    set_current_user(user_id)
+
+    # 2. 文档列表意图：命中则直接给列表，不走检索与流式回答
+    if await _wants_doc_list(req.message, user_id):
         if req.session_id is not None:
             await _append_message(req.session_id, "user", req.message)
 
-        if kb_id is None:
-            # 未选知识库：推事件让前端弹卡片，用户选完再带 kb_id 重发原问题
-            prompt = "请先选择一个知识库，我再列出其中的文档。"
-            if req.session_id is not None:
-                await _append_message(req.session_id, "assistant", prompt)
-
-            async def kb_select_stream():
-                yield _sse("kb_select", {"message": req.message, "prompt": prompt})
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(
-                kb_select_stream(), media_type="text/event-stream"
-            )
-
-        kb = await db.get(KnowledgeBase, kb_id)
+        # kb_id 为 None 表示「全部知识库」，此时列出所有库的文档
+        kb = await db.get(KnowledgeBase, kb_id) if kb_id is not None else None
+        kb_name = kb.name if kb is not None else ALL_KB_NAME
         documents = await _load_documents(db, kb_id)
-        summary = (
-            f"知识库「{kb.name}」暂无文档。"
-            if not documents
-            else f"知识库「{kb.name}」共有 {len(documents)} 个文档。"
-        )
+        # 摘要跟随提问语言，否则英文提问配一句中文会显得很跳
+        if has_cjk(req.message):
+            summary = (
+                f"{kb_name}暂无文档。"
+                if not documents
+                else f"{kb_name}共有 {len(documents)} 个文档。"
+            )
+        else:
+            summary = (
+                f"{kb_name} has no documents."
+                if not documents
+                else f"{kb_name} has {len(documents)} document(s)."
+            )
         # 落库快照：切会话/刷新后靠它还原列表，无需重新查询
         attachment = {
             "doc_list": {
                 "kb_id": kb_id,
-                "kb_name": kb.name,
+                "kb_name": kb_name,
                 "documents": documents,
                 "summary": summary,
             }
@@ -358,16 +339,12 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
         else []
     )
 
-    # 4. 命中知识库时做向量检索；检索失败直接报错，不静默降级
-    hits = []
-    if kb_id is not None:
-        try:
-            hits = await retrieve(db, kb_id, req.message)
-        except EmbeddingError as exc:
-            logger.exception("知识库 %s 检索失败", kb_id)
-            raise BizError(
-                "向量检索暂不可用，请稍后重试", status_code=503
-            ) from exc
+    # 4. 检索：kb_id 为 None 时跨全部知识库；检索失败直接报错，不静默降级
+    try:
+        hits = await retrieve(db, kb_id, req.message)
+    except EmbeddingError as exc:
+        logger.exception("检索失败（kb_id=%s）", kb_id)
+        raise BizError("向量检索暂不可用，请稍后重试", status_code=503) from exc
 
     citations = citations_from_hits(hits)
 
@@ -375,15 +352,18 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
     if req.session_id is not None:
         await _append_message(req.session_id, "user", req.message)
 
-    # 6. 没有命中：固定话术，不调用大模型
+    # 6. 指定了知识库却没命中：固定话术，不调用大模型。
+    # 「全部知识库」模式不拦——那是尽力而为的跨库搜索，没命中就交给模型
+    # 正常回答（否则「你好」这类寒暄也会被拒答）。
     if kb_id is not None and not hits:
+        no_answer = _no_answer_for(req.message)
         if req.session_id is not None:
             await _append_message(
-                req.session_id, "assistant", NO_ANSWER, citations=[]
+                req.session_id, "assistant", no_answer, citations=[]
             )
 
         async def no_hit_stream():
-            yield f"data: {NO_ANSWER}\n\n"
+            yield f"data: {no_answer}\n\n"
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(no_hit_stream(), media_type="text/event-stream")
@@ -397,17 +377,19 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
             # 引用来源必须先于正文推送：前端据此渲染出处，否则流结束后只能靠刷新还原
             if citations:
                 yield _sse("citations", {"citations": citations})
-            stream = await client.chat.completions.create(
-                model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-                messages=messages,
-                stream=True,
-            )
-            async for chunk in stream:
-                content = chunk.choices[0].delta.content
-                if content:
-                    parts.append(content)
-                    yield f"data: {content}\n\n"
-            yield "data: [DONE]\n\n"
+            # 审计覆盖「建流 + 消费完整个流」；客户端中断会记为 failed
+            async with track_call(model=CHAT_MODEL, user_id=user_id):
+                stream = await client.chat.completions.create(
+                    model=CHAT_MODEL,
+                    messages=messages,
+                    stream=True,
+                )
+                async for chunk in stream:
+                    content = chunk.choices[0].delta.content
+                    if content:
+                        parts.append(content)
+                        yield f"data: {content}\n\n"
+                yield "data: [DONE]\n\n"
         finally:
             # 无论正常结束还是客户端中断，都把已生成的部分存下来
             if req.session_id is not None and parts:

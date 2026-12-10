@@ -36,7 +36,7 @@ async function loadDetail(showLoading = false, silent = false) {
   try {
     const detail = await getKnowledgeBase(kbId.value, silent)
     kb.value = detail
-    docs.value = detail.List
+    docs.value = detail.documents
   } catch {
     // 非静默时请求层已统一弹窗，这里只做状态恢复
     if (showLoading) {
@@ -248,8 +248,8 @@ onUnmounted(() => {
 <style scoped>
 .doc-page {
   padding: 24px;
-  background: #f5f7fa;
-  min-height: calc(100vh - 60px);
+  background: var(--page-bg, #eef1f7);
+  min-height: calc(100vh - var(--shell-offset, 124px));
   box-sizing: border-box;
 }
 

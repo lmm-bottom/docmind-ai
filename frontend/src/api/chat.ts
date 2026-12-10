@@ -31,6 +31,9 @@ export interface Citation {
   index: number
   chunk_id: number
   doc_id: number
+  /** 所属知识库：全库检索时同名文件可能来自不同库，需要标出来 */
+  kb_id?: number
+  kb_name?: string
   filename: string
   chunk_index: number
   /** 向量相似度，0~1 */
@@ -67,6 +70,27 @@ export function createChatSession(
 
 export function listChatMessages(sessionId: number): Promise<ChatMessage[]> {
   return request<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`)
+}
+
+export function updateChatSession(
+  sessionId: number,
+  data: { title: string },
+): Promise<ChatSession> {
+  return request<ChatSession>(`/api/chat/sessions/${sessionId}`, {
+    method: 'PATCH',
+    ...jsonBody(data),
+  })
+}
+
+/**
+ * 删除会话。
+ * 后端返回 { error_code: 0, error_msg: "删除成功", data: null }，
+ * request.ts 会自动剥掉外层，这里只关心是否成功。
+ */
+export function deleteChatSession(sessionId: number): Promise<void> {
+  return request<null>(`/api/chat/delete/sessions/${sessionId}`, {
+    method: 'POST',
+  }).then(() => undefined)
 }
 
 // ---------- 流式对话 ----------

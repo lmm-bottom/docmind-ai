@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import AsyncSessionLocal, get_db
-from errors import BizError
+from errors import BizError, Ok, success_body
 from models import Document, KnowledgeBase
 from services.events import publish, subscribe
 from services.ingest import ingest_document
@@ -42,7 +42,7 @@ class DocumentDetail(DocumentOut):
 
 @router.post(
     "/knowledge-bases/{kb_id}/documents",
-    response_model=DocumentOut,
+    response_model=Ok[DocumentOut],
     status_code=status.HTTP_201_CREATED,
 )
 async def upload_document(
@@ -92,27 +92,34 @@ async def upload_document(
             "created_at": doc.created_at.isoformat() if doc.created_at else None,
         },
     )
-    return doc
+    return Ok(data=doc)
 
 
-@router.get("/documents/{doc_id}", response_model=DocumentDetail)
+@router.get("/documents/{doc_id}", response_model=Ok[DocumentDetail])
 async def get_document(doc_id: int, db: AsyncSession = Depends(get_db)):
     doc = await db.get(Document, doc_id)
     if doc is None:
         raise BizError("文档不存在", status_code=404)
-    return doc
+    return Ok(data=doc)
 
 
-@router.delete("/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_document(doc_id: int, db: AsyncSession = Depends(get_db)):
-    doc = await db.get(Document, doc_id)
+class DocumentDeleteIn(BaseModel):
+    """删除文档的请求体：只带一个 id，不用路径参数"""
+
+    id: int
+
+
+@router.post("/documents/delete")
+async def delete_document(payload: DocumentDeleteIn, db: AsyncSession = Depends(get_db)):
+    doc = await db.get(Document, payload.id)
     if doc is None:
         raise BizError("文档不存在", status_code=404)
     kb_id = doc.kb_id
     await db.delete(doc)
     await db.commit()
     # 广播删除事件，其他标签页据此同步移除该行
-    publish(kb_id, {"event": "document.deleted", "doc_id": doc_id, "kb_id": kb_id})
+    publish(kb_id, {"event": "document.deleted", "doc_id": payload.id, "kb_id": kb_id})
+    return success_body("删除成功")
 
 
 @router.get("/knowledge-bases/{kb_id}/events")

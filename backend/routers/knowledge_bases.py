@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import get_db
-from errors import BizError
+from errors import BizError, Ok, success_body
 from models import Document, KnowledgeBase, User
 from routers.documents import DocumentOut
 
@@ -40,9 +40,8 @@ class KnowledgeBaseOut(BaseModel):
 
 
 class KnowledgeBaseDetailOut(KnowledgeBaseOut):
-    """知识库详情：附带该库的文档列表，供文档管理页一次加载。"""
 
-    List: list[DocumentOut] = Field(default_factory=list)
+    documents: list[DocumentOut] = Field(default_factory=list)
 
 
 async def _get_or_404(db: AsyncSession, kb_id: int) -> KnowledgeBase:
@@ -52,7 +51,11 @@ async def _get_or_404(db: AsyncSession, kb_id: int) -> KnowledgeBase:
     return kb
 
 
-@router.post("", response_model=KnowledgeBaseOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=Ok[KnowledgeBaseOut],
+    status_code=status.HTTP_201_CREATED,
+)
 async def create_knowledge_base(
     payload: KnowledgeBaseCreate,
     db: AsyncSession = Depends(get_db),
@@ -70,10 +73,10 @@ async def create_knowledge_base(
     db.add(kb)
     await db.commit()
     await db.refresh(kb)
-    return kb
+    return Ok(data=kb)
 
 
-@router.get("", response_model=list[KnowledgeBaseOut])
+@router.get("", response_model=Ok[list[KnowledgeBaseOut]])
 async def list_knowledge_bases(
     owner_id: int | None = None,
     db: AsyncSession = Depends(get_db),
@@ -82,10 +85,10 @@ async def list_knowledge_bases(
     if owner_id is not None:
         stmt = stmt.where(KnowledgeBase.owner_id == owner_id)
     result = await db.execute(stmt)
-    return result.scalars().all()
+    return Ok(data=result.scalars().all())
 
 
-@router.get("/{kb_id}", response_model=KnowledgeBaseDetailOut)
+@router.get("/{kb_id}", response_model=Ok[KnowledgeBaseDetailOut])
 async def get_knowledge_base(kb_id: int, db: AsyncSession = Depends(get_db)):
     kb = await _get_or_404(db, kb_id)
     result = await db.execute(
@@ -93,18 +96,20 @@ async def get_knowledge_base(kb_id: int, db: AsyncSession = Depends(get_db)):
         .where(Document.kb_id == kb_id)
         .order_by(Document.id.desc())
     )
-    return KnowledgeBaseDetailOut(
-        id=kb.id,
-        owner_id=kb.owner_id,
-        name=kb.name,
-        description=kb.description,
-        is_public=kb.is_public,
-        created_at=kb.created_at,
-        List=result.scalars().all(),
+    return Ok(
+        data=KnowledgeBaseDetailOut(
+            id=kb.id,
+            owner_id=kb.owner_id,
+            name=kb.name,
+            description=kb.description,
+            is_public=kb.is_public,
+            created_at=kb.created_at,
+            documents=result.scalars().all(),
+        )
     )
 
 
-@router.patch("/{kb_id}", response_model=KnowledgeBaseOut)
+@router.patch("/{kb_id}", response_model=Ok[KnowledgeBaseOut])
 async def update_knowledge_base(
     kb_id: int,
     payload: KnowledgeBaseUpdate,
@@ -115,11 +120,12 @@ async def update_knowledge_base(
         setattr(kb, field, value)
     await db.commit()
     await db.refresh(kb)
-    return kb
+    return Ok(data=kb)
 
 
-@router.delete("/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{kb_id}")
 async def delete_knowledge_base(kb_id: int, db: AsyncSession = Depends(get_db)):
     kb = await _get_or_404(db, kb_id)
     await db.delete(kb)
     await db.commit()
+    return success_body("删除成功")

@@ -25,6 +25,7 @@ from config import (
     EMBEDDING_MODEL,
     EMBEDDING_PROVIDER,
 )
+from services.audit import track_call
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +67,13 @@ async def _embed_batch(batch: list[str]) -> list[list[float]]:
 
     for attempt in range(MAX_RETRIES):
         try:
-            resp = await _get_client().embeddings.create(
-                model=EMBEDDING_MODEL,
-                input=batch,
-                dimensions=EMBEDDING_DIM,
-            )
+            # 每次重试都是一次真实调用，各自记一条审计日志
+            async with track_call(model=EMBEDDING_MODEL):
+                resp = await _get_client().embeddings.create(
+                    model=EMBEDDING_MODEL,
+                    input=batch,
+                    dimensions=EMBEDDING_DIM,
+                )
             # 兼容接口不保证顺序，按 index 排回去
             items = sorted(resp.data, key=lambda item: item.index)
             vectors = [list(item.embedding) for item in items]

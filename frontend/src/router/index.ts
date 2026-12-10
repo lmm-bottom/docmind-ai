@@ -6,6 +6,12 @@ const router = createRouter({
   routes: [
     {
       path: '/',
+      name: 'dashboard',
+      component: () => import('../views/DashboardView.vue'),
+      meta: { title: '首页' },
+    },
+    {
+      path: '/chat',
       name: 'chat',
       component: ChatView,
       meta: { title: '智能问答' },

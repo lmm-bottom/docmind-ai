@@ -39,6 +39,27 @@ export interface RequestConfig {
   silent?: boolean
 }
 
+/**
+ * 后端统一成功响应体：{ error_code: 0, error_msg: "", data: ... }
+ * 这里自动剥掉外层，业务代码拿到的仍是裸数据（数组 / 对象 / null）。
+ */
+interface SuccessEnvelope {
+  error_code: number
+  error_msg: string
+  data: unknown
+}
+
+/** 判断响应体是否是统一包装格式 */
+function isEnvelope(body: unknown): body is SuccessEnvelope {
+  return (
+    body !== null &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
+    'error_code' in body &&
+    'data' in body
+  )
+}
+
 /** 按配置决定是否弹窗，然后抛出 ApiError */
 function fail(status: number, body: unknown, silent = false): never {
   const error = toApiError(status, body)
@@ -73,15 +94,15 @@ export async function request<T>(
 
   if (response.status === 204) return undefined as T
 
-  const data = (await response.json()) as T
-  // 兼容「HTTP 200 + error_code」的历史格式
-  if (data && typeof data === 'object' && !Array.isArray(data)) {
-    const record = data as Record<string, unknown>
-    if (typeof record.error_code === 'number' && record.error_code !== 0) {
-      fail(response.status, record, silent)
-    }
+  const data = (await response.json()) as unknown
+  if (isEnvelope(data)) {
+    // 兼容「HTTP 200 + error_code」的历史格式
+    if (data.error_code !== 0) fail(response.status, data, silent)
+    // 剥掉外层，业务代码只关心 data
+    return data.data as T
   }
-  return data
+  // 兜底：后端未包装的旧格式原样返回，避免升级期间前端崩掉
+  return data as T
 }
 
 /** 生成 JSON 请求头与序列化 body，供各 API 复用 */

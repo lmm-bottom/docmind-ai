@@ -6,12 +6,17 @@ import {
   listChatSessions,
   createChatSession,
   listChatMessages,
+  updateChatSession,
+  deleteChatSession,
   type ChatSession,
   type Citation,
 } from '@/api/chat'
 
 export interface DocItem {
   id: number
+  /** 所属知识库：全库列表时每条都要标出来 */
+  kb_id?: number
+  kb_name?: string
   filename: string
   status: string
   chunk_count: number
@@ -25,10 +30,13 @@ export interface Message {
   content: string
   /** 是否正在流式生成 */
   streaming?: boolean
-  /** 需要用户先选知识库：卡片选择框 */
-  kbSelect?: { message: string; prompt: string }
-  /** 文档列表结果 */
-  docList?: { kbId: number; kbName: string; documents: DocItem[]; summary: string }
+  /** 文档列表结果（kbId 为 null 表示全部知识库） */
+  docList?: {
+    kbId: number | null
+    kbName: string
+    documents: DocItem[]
+    summary: string
+  }
   /** RAG 引用来源，index 与正文里的 [n] 标号对应 */
   citations?: Citation[]
 }
@@ -79,11 +87,16 @@ export const useChatStore = defineStore('chat', () => {
         }
         // 还原落库的结构化快照，切会话/刷新后列表不丢
         const docList = m.attachments?.doc_list as
-          | { kb_id: number; kb_name: string; documents: DocItem[]; summary: string }
+          | {
+              kb_id: number | null
+              kb_name: string
+              documents: DocItem[]
+              summary: string
+            }
           | undefined
         if (docList) {
           msg.docList = {
-            kbId: docList.kb_id,
+            kbId: docList.kb_id ?? null,
             kbName: docList.kb_name,
             documents: docList.documents ?? [],
             summary: docList.summary ?? '',
@@ -140,16 +153,10 @@ export const useChatStore = defineStore('chat', () => {
         },
         onEvent(name, payload) {
           const data = payload as Record<string, unknown>
-          if (name === 'kb_select') {
-            assistantMsg.content = String(data.prompt ?? '')
-            assistantMsg.kbSelect = {
-              message: String(data.message ?? message),
-              prompt: String(data.prompt ?? ''),
-            }
-          } else if (name === 'doc_list') {
+          if (name === 'doc_list') {
             assistantMsg.content = String(data.summary ?? '')
             assistantMsg.docList = {
-              kbId: Number(data.kb_id),
+              kbId: data.kb_id == null ? null : Number(data.kb_id),
               kbName: String(data.kb_name ?? ''),
               documents: (data.documents as DocItem[]) ?? [],
               summary: String(data.summary ?? ''),
@@ -185,20 +192,28 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  /**
-   * 用户在卡片里选了知识库：绑定该库并重发原问题。
-   * 不重复追加用户气泡（问题已经显示过了）。
-   */
-  async function chooseKbAndRetry(kbId: number, message: string) {
-    selectedKbId.value = kbId
-    // 会话已绑定旧知识库时需新建，否则 kb_id 不会生效
-    await newSession(kbId)
-    await send(message, { appendUser: false })
-  }
-
   /** 停止生成 */
   function stop() {
     controller?.abort()
+  }
+
+  /** 改会话标题 */
+  async function renameSession(sessionId: number, title: string) {
+    const updated = await updateChatSession(sessionId, { title })
+    const target = sessions.value.find((s) => s.id === sessionId)
+    // 接口已返回完整对象，本地同步一份即可，不必重拉列表
+    if (target) target.title = updated.title
+  }
+
+  /** 删除会话（后端级联删除其消息） */
+  async function removeSession(sessionId: number) {
+    await deleteChatSession(sessionId)
+    sessions.value = sessions.value.filter((s) => s.id !== sessionId)
+    // 删掉的是当前会话时，回到"未选中"状态，避免后续消息写进已删除的会话
+    if (currentSessionId.value === sessionId) {
+      currentSessionId.value = null
+      messages.value = []
+    }
   }
 
   /** 清空当前对话显示（不删除后端会话） */
@@ -216,8 +231,9 @@ export const useChatStore = defineStore('chat', () => {
     newSession,
     selectSession,
     send,
-    chooseKbAndRetry,
     stop,
+    renameSession,
+    removeSession,
     clear,
   }
 })

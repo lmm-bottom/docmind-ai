@@ -6,15 +6,31 @@
 - 绝不把堆栈或内部实现细节返回给客户端。
 """
 import logging
+from typing import Generic, TypeVar
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 logger = logging.getLogger("docmind")
 
 # 业务错误统一使用的错误码；后续可按模块细分（如 1001 表示配额不足）
 DEFAULT_ERROR_CODE = 1
+
+T = TypeVar("T")
+
+
+class Ok(BaseModel, Generic[T]):
+    """统一成功响应模型，配合 ``response_model=Ok[XxxOut]`` 使用。
+
+    用泛型而不是直接返回 dict：这样 data 里的 ORM 对象仍能由
+    ``from_attributes`` 的响应模型正确序列化，OpenAPI 文档也准确。
+    """
+
+    error_code: int = 0
+    error_msg: str = ""
+    data: T
 
 
 class BizError(Exception):
@@ -35,6 +51,10 @@ class BizError(Exception):
 def error_body(message: str, code: int = DEFAULT_ERROR_CODE) -> dict:
     """统一错误响应体"""
     return {"error_code": code, "error_message": message}
+
+
+def success_body(message: str = "操作成功", data=None) -> dict:
+    return {"error_code": 0, "error_msg": message, "data": data}
 
 
 def _format_validation_error(exc: RequestValidationError) -> str:

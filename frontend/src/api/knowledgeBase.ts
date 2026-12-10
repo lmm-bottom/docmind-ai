@@ -22,7 +22,7 @@ export interface DocumentInfo {
 
 /** 知识库详情：一次返回知识库信息和文档列表 */
 export interface KnowledgeBaseDetail extends KnowledgeBase {
-  List: DocumentInfo[]
+  documents: DocumentInfo[]
 }
 
 // ---------- 知识库 ----------
@@ -32,7 +32,7 @@ export function listKnowledgeBases(): Promise<KnowledgeBase[]> {
 }
 
 /**
- * 查询知识库详情（含文档列表 List）。
+ * 查询知识库详情（含文档列表 documents）。
  * @param silent 静默模式：出错不弹窗，用于后台轮询
  */
 export function getKnowledgeBase(
@@ -67,7 +67,10 @@ export function updateKnowledgeBase(
 }
 
 export function deleteKnowledgeBase(id: number): Promise<void> {
-  return request<void>(`/api/knowledge-bases/${id}`, { method: 'DELETE' })
+  // 后端返回 { error_code: 0, error_msg: "删除成功", data: null }，解包后为 null
+  return request<null>(`/api/knowledge-bases/${id}`, { method: 'DELETE' }).then(
+    () => undefined,
+  )
 }
 
 // ---------- 文档 ----------
@@ -90,6 +93,10 @@ export function uploadDocument(kbId: number, file: File): Promise<DocumentInfo> 
   })
 }
 
-export function deleteDocument(docId: number): Promise<void> {
-  return request<void>(`/api/documents/${docId}`, { method: 'DELETE' })
+export function deleteDocument(id: number): Promise<void> {
+  // 后端：POST /api/documents/delete，body { id }，返回 { error_code: 0, error_msg: "删除成功", data: null }
+  return request<null>('/api/documents/delete', {
+    method: 'POST',
+    ...jsonBody({ id }),
+  }).then(() => undefined)
 }
