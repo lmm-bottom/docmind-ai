@@ -18,6 +18,8 @@ const uploadRef = ref()
 
 /** 本轮并发上传的数量：全部结束后才统一刷新一次知识库详情 */
 let pendingUploads = 0
+/** 本轮成功上传的数量：全失败就不刷新，省掉一次无意义的请求 */
+let succeededUploads = 0
 
 /** SSE 订阅句柄 */
 let subscription: { close: () => void } | null = null
@@ -110,10 +112,14 @@ function connectEvents() {
 
 /** 自定义上传：直接用封装的 API，便于错误处理 */
 async function handleUpload(options: { file: File }) {
+  // 从空闲进入新一轮上传时重置计数，避免上一轮的成功数污染本轮判断
+  if (pendingUploads === 0) succeededUploads = 0
+
   pendingUploads += 1
   uploading.value = true
   try {
     const uploaded = await uploadDocument(kbId.value, options.file)
+    succeededUploads += 1
     ElMessage.success('上传成功，正在后台解析')
     // 正常情况由 SSE 的 created 事件插入；SSE 断开（降级轮询中）时先占位，避免界面无反馈
     if (fallbackTimer != null) {
@@ -124,8 +130,9 @@ async function handleUpload(options: { file: File }) {
   } finally {
     pendingUploads -= 1
     uploading.value = pendingUploads > 0
-    // 本轮所有上传都结束后，统一刷新一次知识库详情
-    if (pendingUploads === 0) {
+    // 本轮所有上传都结束，且至少成功一个，才刷新知识库详情。
+    // 全失败时列表没有任何变化，再拉一次纯属浪费。
+    if (pendingUploads === 0 && succeededUploads > 0) {
       await loadDetail(false, true)
     }
   }

@@ -3,6 +3,13 @@
 注意：必须在 load_dotenv() 之后导入，否则读到的是默认值。
 """
 import os
+from pathlib import Path
+
+# 原始文件存储目录：预览要还原版式就必须留着原文件（PDF/DOCX 由前端渲染）。
+# 默认放在 backend/storage，用绝对路径是为了不依赖启动时的工作目录。
+STORAGE_DIR = Path(
+    os.getenv("STORAGE_DIR") or (Path(__file__).resolve().parent / "storage")
+)
 
 # 向量化
 EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "dashscope")
@@ -30,6 +37,13 @@ RAG_RECALL_K = int(os.getenv("RAG_RECALL_K", "20"))
 # 实测中文下 similarity() 只有 0.01~0.07，必须用 word_similarity()
 # 0.2 是在剥离疑问词后、按现有文档语料定的：相关查询 0.25~1.0，无关查询 <0.1
 RAG_KEYWORD_MIN_SIM = float(os.getenv("RAG_KEYWORD_MIN_SIM", "0.2"))
+
+# 鉴权（JWT）
+# 生产环境必须用环境变量覆盖这个默认值，否则任何人都能自己签 token。
+JWT_SECRET = os.getenv("JWT_SECRET", "docmind-dev-secret-change-me")
+JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+# 默认 7 天：知识库工具不像网银，过期太短会一直要求重登
+JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "10080"))
 
 # 跨语言检索：英文提问先译成中文再检索。
 # 跨语言余弦分比同语言低约 0.3（实测 0.29 vs 0.69），不译会被 RAG_MIN_SCORE 挡掉；

@@ -53,7 +53,7 @@ async def ingest_document(doc_id: int, filename: str, content: bytes) -> None:
 
     # 向量化在网络请求中进行，放在数据库事务之外，避免长时间占用连接
     try:
-        vectors = await embed_texts(chunks)
+        vectors = await embed_texts([chunk.content for chunk in chunks])
     except EmbeddingError as exc:
         logger.exception("文档 %s 向量化失败", doc_id)
         await _mark_failed(doc_id, f"向量化失败: {exc}")
@@ -83,7 +83,9 @@ async def ingest_document(doc_id: int, filename: str, content: bytes) -> None:
                             "doc_id": doc_id,
                             "kb_id": doc.kb_id,
                             "chunk_index": idx,
-                            "content": chunk,
+                            "content": chunk.content,
+                            # 切片起点页号：前端点引用时直接跳这页，不再靠文本反查
+                            "page_no": chunk.page_no,
                             "embedding": vector,
                         }
                         for idx, (chunk, vector) in enumerate(zip(chunks, vectors))

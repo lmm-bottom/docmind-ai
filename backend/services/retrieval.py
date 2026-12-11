@@ -11,7 +11,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import (
@@ -76,6 +76,9 @@ class ChunkHit:
     kb_name: str
     filename: str
     chunk_index: int
+    # 切片起点页号（1-based）；只有 PDF 有，其它格式为 None。
+    # 引用跳转直接用它，不用再拿片段文本去全文里搜页码。
+    page_no: int | None
     content: str
     # 展示用相似度（0~1）：向量路是余弦相似度，关键词路是 word_similarity
     score: float
@@ -89,15 +92,25 @@ async def retrieve(
     query: str,
     top_k: int = RAG_TOP_K,
     min_score: float = RAG_MIN_SCORE,
+    owner_id: int | None = None,
+    doc_ids: list[int] | None = None,
 ) -> list[ChunkHit]:
     """返回与 query 最相关的 top_k 个分块。
 
-    kb_id 为 None 表示跨全部知识库检索（"全部知识库"模式）。
+    kb_id 为 None 表示跨知识库检索（"全部知识库"模式）；
+    owner_id 不为 None 时，跨库检索只会命中该用户自己的库与公开库——
+    不加这个限制，任何登录用户都能把别人的私有文档检索出来。
+    指定 kb_id 时由调用方先做归属校验，这里不再重复过滤。
+
+    doc_ids 不为空时只在这些文档内检索（工作台左侧勾选的来源）。
+    传空列表等价于不限制——「一篇都没勾」在 UI 上的语义就是全部来源。
+
     score 为展示用相似度（0~1，越大越相关）；低于门槛的丢弃。
     排序依据是 RRF 融合分，见 rrf_score。
 
     英文提问会先改写成中文检索式，与原句一起检索（见 services/query_expand.py）。
     """
+    doc_ids = doc_ids or None
     # 查询变体：中文提问就是 [原句]，英文提问是 [中文检索式…, 原句]。
     # 中文检索式放前面：它的余弦分落在同语言区间，用它当展示分才有可比性。
     queries = await expand_queries(query)
@@ -110,7 +123,9 @@ async def retrieve(
     # 避免"排名靠前却显示更低相似度"，也让 RRF 不把同一片段重复计分。
     vector_hits = _merge_vector_lists(
         [
-            await _vector_recall(db, kb_id, vec, RAG_RECALL_K, min_score)
+            await _vector_recall(
+                db, kb_id, vec, RAG_RECALL_K, min_score, owner_id, doc_ids
+            )
             for vec in vectors
         ],
         RAG_RECALL_K,
@@ -123,7 +138,8 @@ async def retrieve(
     # 英文原句匹配文档里夹带的英文词（品牌名、型号、缩写）。
     # 同一个 AsyncSession 不能并发执行，就顺序跑——几千 chunk 都是毫秒级。
     keyword_lists = [
-        await _keyword_recall(db, kb_id, q, RAG_RECALL_K) for q in queries
+        await _keyword_recall(db, kb_id, q, RAG_RECALL_K, owner_id, doc_ids)
+        for q in queries
     ]
     return _fuse([vector_hits, *keyword_lists], top_k)
 
@@ -148,8 +164,14 @@ async def _vector_recall(
     query_vec: list[float],
     limit: int,
     min_score: float,
+    owner_id: int | None = None,
+    doc_ids: list[int] | None = None,
 ) -> list[ChunkHit]:
-    """向量路：pgvector 余弦距离 top-N。kb_id 为 None 时不限知识库。"""
+    """向量路：pgvector 余弦距离 top-N。
+
+    kb_id 为 None 时不限库；owner_id 不为 None 时只在自己的库与公开库里找；
+    doc_ids 不为空时再收窄到指定文档。
+    """
     # pgvector 的 <=> 是余弦距离，相似度 = 1 - 距离
     distance = DocChunk.embedding.cosine_distance(query_vec)
 
@@ -160,6 +182,7 @@ async def _vector_recall(
             DocChunk.kb_id,
             KnowledgeBase.name,
             DocChunk.chunk_index,
+            DocChunk.page_no,
             DocChunk.content,
             Document.filename,
             distance.label("distance"),
@@ -176,6 +199,17 @@ async def _vector_recall(
     )
     if kb_id is not None:
         stmt = stmt.where(DocChunk.kb_id == kb_id)
+    elif owner_id is not None:
+        stmt = stmt.where(
+            or_(
+                KnowledgeBase.owner_id == owner_id,
+                KnowledgeBase.is_public.is_(True),
+            )
+        )
+    # 勾选了来源文档就只在这些文档里召回。这里用 in_ 而不是 JOIN：
+    # doc_id 上已有索引，in 列表通常只有几个 id，走索引比再连一张表便宜。
+    if doc_ids:
+        stmt = stmt.where(DocChunk.doc_id.in_(doc_ids))
 
     rows = (await db.execute(stmt)).all()
     return [
@@ -186,6 +220,7 @@ async def _vector_recall(
             kb_name=kb_name,
             filename=filename,
             chunk_index=chunk_index,
+            page_no=page_no,
             content=content,
             score=1 - float(dist),
         )
@@ -195,6 +230,7 @@ async def _vector_recall(
             chunk_kb_id,
             kb_name,
             chunk_index,
+            page_no,
             content,
             filename,
             dist,
@@ -215,7 +251,8 @@ async def _vector_recall(
 # "could not determine data type of parameter"，向量路却不会（它走 ORM 有类型）。
 _KEYWORD_SQL = text(
     """
-    SELECT c.id, c.doc_id, c.kb_id, kb.name AS kb_name, c.chunk_index, c.content,
+    SELECT c.id, c.doc_id, c.kb_id, kb.name AS kb_name, c.chunk_index, c.page_no,
+           c.content,
            d.filename,
            GREATEST(
                word_similarity(:q, c.content),
@@ -230,6 +267,18 @@ _KEYWORD_SQL = text(
       )
       AND d.status = 'completed'
       AND (:q <% c.content OR :q <% d.filename)
+      AND (
+        CAST(:owner_id AS INTEGER) IS NULL
+        OR CAST(:kb_id AS INTEGER) IS NOT NULL
+        OR kb.owner_id = CAST(:owner_id AS INTEGER)
+        OR kb.is_public
+      )
+      AND (
+        CAST(:doc_ids AS TEXT) IS NULL
+        OR c.doc_id = ANY(
+            string_to_array(CAST(:doc_ids AS TEXT), ',')::int[]
+        )
+      )
     ORDER BY sim DESC
     LIMIT :limit
     """
@@ -237,16 +286,27 @@ _KEYWORD_SQL = text(
 
 
 async def _keyword_recall(
-    db: AsyncSession, kb_id: int | None, query: str, limit: int
+    db: AsyncSession,
+    kb_id: int | None,
+    query: str,
+    limit: int,
+    owner_id: int | None = None,
+    doc_ids: list[int] | None = None,
 ) -> list[ChunkHit]:
     """关键词路：pg_trgm 三元组相似度 top-N（正文 + 文件名），走 GIN 索引。
 
-    kb_id 为 None 时不限库。
+    kb_id 为 None 时不限库；owner_id 不为 None 时只在自己的库与公开库里找；
+    doc_ids 不为空时再收窄到指定文档。
     """
     # 剥掉疑问词后太短（<2 字）就没有 trigram 可匹配了，直接跳过这一路
     keyword_query = _normalize_for_keyword(query).strip()
     if len(keyword_query) < 2:
         return []
+
+    # 用逗号串而不是数组参数：asyncpg 对 text() 里的 list 参数推断不出 int[] 类型，
+    # 会报 "could not determine data type"；拼成 "1,2,3" 再转 int[] 最稳，
+    # 而且这里拼进去的全是 int（Pydantic 已校验），没有注入风险。
+    doc_ids_param = ",".join(str(i) for i in doc_ids) if doc_ids else None
 
     try:
         # `<%` 依赖 pg_trgm.word_similarity_threshold 这个 GUC，默认 0.6 偏严。
@@ -264,7 +324,13 @@ async def _keyword_recall(
             rows = (
                 await db.execute(
                     _KEYWORD_SQL,
-                    {"q": keyword_query, "kb_id": kb_id, "limit": limit},
+                    {
+                        "q": keyword_query,
+                        "kb_id": kb_id,
+                        "owner_id": owner_id,
+                        "doc_ids": doc_ids_param,
+                        "limit": limit,
+                    },
                 )
             ).all()
     except Exception:
@@ -279,6 +345,7 @@ async def _keyword_recall(
             kb_name=kb_name,
             filename=filename,
             chunk_index=chunk_index,
+            page_no=page_no,
             content=content,
             score=float(sim),
         )
@@ -288,6 +355,7 @@ async def _keyword_recall(
             chunk_kb_id,
             kb_name,
             chunk_index,
+            page_no,
             content,
             filename,
             sim,

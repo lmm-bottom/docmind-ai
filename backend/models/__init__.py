@@ -57,9 +57,21 @@ class Document(Base):
     status: Mapped[str] = mapped_column(String(32), default="processing", nullable=False, index=True)
     error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # 原始文件在 STORAGE_DIR 下的相对文件名（如 "12.pdf"）。
+    # 旧版本上传的文档只解析不落盘，这里是 None，预览会退回纯文本。
+    storage_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False 
     )
+
+    @property
+    def source_available(self) -> bool:
+        """是否有原始文件可供「原版预览」。
+
+        做成属性而不是列：它完全由 storage_path 推导，存进数据库只会多一个
+        可能不一致的字段。Pydantic 的 from_attributes 会直接读这个属性。
+        """
+        return bool(self.storage_path)
 
 
 class DocChunk(Base):
@@ -70,6 +82,9 @@ class DocChunk(Base):
     kb_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False, index=True)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # 切片起点所在的页码（1-based）。只有 PDF 有真实页码，
+    # txt / md / docx 没有「页」的概念，这里为 None，前端退回按段序号定位。
+    page_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # pgvector 向量列，维度由 EMBEDDING_DIM 决定（当前 text-embedding-v4 = 1024）
     embedding: Mapped[list[float] | None] = mapped_column(
         Vector(EMBEDDING_DIM), nullable=True

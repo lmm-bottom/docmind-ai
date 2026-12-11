@@ -33,21 +33,24 @@ export function listKnowledgeBases(): Promise<KnowledgeBase[]> {
 
 /**
  * 查询知识库详情（含文档列表 documents）。
+ * 后端接口：GET /api/knowledge-bases/getDocs?id=5
  * @param silent 静默模式：出错不弹窗，用于后台轮询
  */
 export function getKnowledgeBase(
   id: number,
   silent = false,
 ): Promise<KnowledgeBaseDetail> {
-  return request<KnowledgeBaseDetail>(`/api/knowledge-bases/${id}`, undefined, {
-    silent,
-  })
+  return request<KnowledgeBaseDetail>(
+    `/api/knowledge-bases/getDocs?id=${id}`,
+    undefined,
+    { silent },
+  )
 }
 
+/** 创建知识库：owner 由后端从 token 取，不作为入参 */
 export function createKnowledgeBase(data: {
   name: string
   description?: string
-  owner_id?: number
   is_public?: boolean
 }): Promise<KnowledgeBase> {
   return request<KnowledgeBase>('/api/knowledge-bases', {

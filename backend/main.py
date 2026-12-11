@@ -11,7 +11,15 @@ from sqlalchemy import text
 
 from db import engine
 from errors import register_exception_handlers
-from routers import audit, chat, chat_sessions, documents, knowledge_bases, search
+from routers import (
+    audit,
+    auth,
+    chat,
+    chat_sessions,
+    documents,
+    knowledge_bases,
+    search,
+)
 
 app = FastAPI(title="DocMind AI", version="0.2.0")
 
@@ -26,6 +34,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(chat_sessions.router)
 app.include_router(audit.router)

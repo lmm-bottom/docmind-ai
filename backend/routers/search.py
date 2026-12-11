@@ -14,9 +14,11 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import get_db
+from deps import get_current_user
 from errors import Ok
-from models import Document, KnowledgeBase
+from models import Document, KnowledgeBase, User
 from routers.knowledge_bases import KnowledgeBaseOut
+from services.access import is_admin
 from services.query_expand import needs_translation, translate_query
 
 router = APIRouter(prefix="/api", tags=["search"])
@@ -77,12 +79,14 @@ class SearchOut(BaseModel):
 async def search_all(
     q: str = Query(..., min_length=1, max_length=100, description="关键词"),
     limit: int = Query(20, ge=1, le=100, description="每类结果的上限"),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """按关键词搜知识库与文档，两类结果各自独立限流。
 
     匹配规则：知识库看名称/描述，文档看文件名；都用 ILIKE 做大小写不敏感匹配。
     英文关键词会先用中文改写再匹配（文档名多为中文）。
+    搜索范围与列表页一致：自己的库 + 公开库，admin 不限。
     没搜到就返回空数组，不用 404 —— 搜不到是正常结果，不是错误。
     """
     keyword = q.strip()
@@ -90,47 +94,45 @@ async def search_all(
         return Ok(data=SearchOut(knowledge_bases=[], documents=[]))
 
     patterns = await _like_patterns(keyword)
-
-    kbs = (
-        (
-            await db.execute(
-                select(KnowledgeBase)
-                .where(
-                    or_(
-                        *[
-                            KnowledgeBase.name.ilike(p, escape=_LIKE_ESCAPE)
-                            for p in patterns
-                        ],
-                        *[
-                            KnowledgeBase.description.ilike(p, escape=_LIKE_ESCAPE)
-                            for p in patterns
-                        ],
-                    )
-                )
-                .order_by(KnowledgeBase.id)
-                .limit(limit)
-            )
+    # 没这个条件，任何登录用户都能用搜索探出别人私有文档的文件名
+    visible = (
+        None
+        if is_admin(user)
+        else or_(
+            KnowledgeBase.owner_id == user.id,
+            KnowledgeBase.is_public.is_(True),
         )
+    )
+
+    kb_stmt = select(KnowledgeBase).where(
+        or_(
+            *[KnowledgeBase.name.ilike(p, escape=_LIKE_ESCAPE) for p in patterns],
+            *[
+                KnowledgeBase.description.ilike(p, escape=_LIKE_ESCAPE)
+                for p in patterns
+            ],
+        )
+    )
+    if visible is not None:
+        kb_stmt = kb_stmt.where(visible)
+    kbs = (
+        (await db.execute(kb_stmt.order_by(KnowledgeBase.id).limit(limit)))
         .scalars()
         .all()
     )
 
     # 文档需要 join 出知识库名，前端才能显示「这个文档属于哪个库」
-    rows = (
-        await db.execute(
-            select(Document, KnowledgeBase.name)
-            .join(KnowledgeBase, KnowledgeBase.id == Document.kb_id)
-            .where(
-                or_(
-                    *[
-                        Document.filename.ilike(p, escape=_LIKE_ESCAPE)
-                        for p in patterns
-                    ]
-                )
-            )
-            .order_by(Document.id.desc())
-            .limit(limit)
+    doc_stmt = (
+        select(Document, KnowledgeBase.name)
+        .join(KnowledgeBase, KnowledgeBase.id == Document.kb_id)
+        .where(
+            or_(*[Document.filename.ilike(p, escape=_LIKE_ESCAPE) for p in patterns])
         )
+    )
+    if visible is not None:
+        doc_stmt = doc_stmt.where(visible)
+    rows = (
+        await db.execute(doc_stmt.order_by(Document.id.desc()).limit(limit))
     ).all()
 
     documents = [

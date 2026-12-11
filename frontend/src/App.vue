@@ -1,17 +1,30 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { pushRecentSearch } from '@/utils/recentSearches'
+import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
 const router = useRouter()
+const userStore = useUserStore()
 
 const keyword = ref('')
+
+/** 登录页是独立布局：不显示顶栏与标签栏 */
+const isAuthPage = computed(() => route.meta.public === true)
+
+/** 头像用邮箱首字母，没登录时给个占位字母 */
+const avatarLetter = computed(() => {
+  const email = userStore.user?.email
+  // charAt 而不是 email[0]：后者在 noUncheckedIndexedAccess 下是 string | undefined
+  return email ? email.charAt(0).toUpperCase() : 'U'
+})
 
 /** 顶部标签：首页为看板，其余为现有功能页 */
 const tabs = [
   { to: '/', label: '首页' },
   { to: '/chat', label: '智能问答' },
+  { to: '/workspace', label: '工作台' },
   { to: '/kb', label: '知识库' },
   { to: '/about', label: '关于' },
 ]
@@ -29,6 +42,17 @@ function submitSearch() {
   router.push({ path: '/kb', query: q ? { q } : {} })
 }
 
+async function onUserCommand(command: string) {
+  if (command !== 'logout') return
+  userStore.logout()
+  await router.replace('/login')
+}
+
+// 带着本地 token 进页面时校验一次，过期会被 request 层送回登录页
+onMounted(() => {
+  userStore.loadMe()
+})
+
 // 从看板「最近搜索」等处跳进来时，把 ?q= 回填到输入框，避免搜索框和结果不一致
 watch(
   () => route.query.q,
@@ -40,7 +64,7 @@ watch(
 
 <template>
   <div class="app-shell">
-    <header class="topbar">
+    <header v-if="!isAuthPage" class="topbar">
       <button class="icon-btn" type="button" aria-label="收起导航">
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
           <path
@@ -111,25 +135,22 @@ watch(
           </svg>
         </button>
 
-        <div class="user" title="未登录">
-          <span class="avatar" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18">
-              <circle cx="12" cy="9" r="3.4" fill="none" stroke="currentColor" stroke-width="1.7" />
-              <path
-                d="M5.5 19c.7-3 3.3-4.6 6.5-4.6s5.8 1.6 6.5 4.6"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.7"
-                stroke-linecap="round"
-              />
-            </svg>
-          </span>
-          <span class="user-name">未登录</span>
-        </div>
+        <el-dropdown v-if="userStore.isLoggedIn" trigger="click" @command="onUserCommand">
+          <div class="user" :title="userStore.displayName">
+            <span class="avatar" aria-hidden="true">{{ avatarLetter }}</span>
+            <span class="user-name">{{ userStore.displayName }}</span>
+          </div>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item disabled>{{ userStore.user?.email ?? '加载中…' }}</el-dropdown-item>
+              <el-dropdown-item divided command="logout">退出登录</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
       </div>
     </header>
 
-    <div class="subnav">
+    <div v-if="!isAuthPage" class="subnav">
       <button class="fab" type="button" aria-label="新建" @click="router.push('/kb')">+</button>
       <nav class="tabs">
         <RouterLink
@@ -289,7 +310,8 @@ watch(
   margin-left: 6px;
   padding: 4px 10px 4px 4px;
   border-radius: 999px;
-  cursor: default;
+  cursor: pointer;
+  outline: none;
 }
 
 .user:hover {
@@ -304,8 +326,11 @@ watch(
   height: 30px;
   border-radius: 50%;
   background: #e9eef7;
-  color: #7c8aa3;
+  color: #3d5a94;
   border: 1px solid rgba(255, 255, 255, 0.5);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .user-name {

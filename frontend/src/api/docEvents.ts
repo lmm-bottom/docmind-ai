@@ -5,6 +5,7 @@
  * 文档解析状态一变就收到推送，替代定时轮询。
  */
 import type { DocumentInfo } from './knowledgeBase'
+import { getToken } from './request'
 
 /** 后端推送的事件体 */
 export interface DocumentEvent {
@@ -42,7 +43,11 @@ export function subscribeDocEvents(
   kbId: number,
   callbacks: DocEventCallbacks,
 ): DocEventSubscription {
-  const source = new EventSource(`/api/knowledge-bases/${kbId}/events`)
+  // EventSource 不能自定义请求头，token 只能拼在 URL 上；
+  // 后端 deps.extract_token 对这条路径做了兼容。
+  const token = getToken()
+  const query = token ? `?token=${encodeURIComponent(token)}` : ''
+  const source = new EventSource(`/api/knowledge-bases/${kbId}/events${query}`)
 
   source.onopen = () => callbacks.onOpen?.()
 

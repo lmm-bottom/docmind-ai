@@ -52,6 +52,8 @@ export const useChatStore = defineStore('chat', () => {
   const sessions = ref<ChatSession[]>([])
   const currentSessionId = ref<number | null>(null)
   const selectedKbId = ref<number | null>(null)
+  // 工作台里勾选的「来源文档」：空数组表示全部来源（与未选知识库同义）
+  const selectedDocIds = ref<number[]>([])
 
   /** 加载会话列表 */
   async function loadSessions() {
@@ -112,9 +114,12 @@ export const useChatStore = defineStore('chat', () => {
     if (session) selectedKbId.value = session.kb_id
   }
 
-  /** 发送用户消息并流式接收回复 */
-  async function send(message: string, options: { appendUser?: boolean } = {}) {
-    if (!message.trim() || isGenerating.value) return
+  /** 发送用户消息并流式接收回复；返回是否成功（失败时请求层已弹窗） */
+  async function send(
+    message: string,
+    options: { appendUser?: boolean } = {},
+  ): Promise<boolean> {
+    if (!message.trim() || isGenerating.value) return false
     const { appendUser = true } = options
 
     // 首次发消息时才真正创建会话（消息需要 session_id 才能落库）。
@@ -144,45 +149,64 @@ export const useChatStore = defineStore('chat', () => {
     isGenerating.value = true
     controller = new AbortController()
 
-    await streamChat(
-      message,
-      controller.signal,
-      {
-        onDelta(text) {
-          assistantMsg.content += text
-        },
-        onEvent(name, payload) {
-          const data = payload as Record<string, unknown>
-          if (name === 'doc_list') {
-            assistantMsg.content = String(data.summary ?? '')
-            assistantMsg.docList = {
-              kbId: data.kb_id == null ? null : Number(data.kb_id),
-              kbName: String(data.kb_name ?? ''),
-              documents: (data.documents as DocItem[]) ?? [],
-              summary: String(data.summary ?? ''),
+    let ok = true
+    try {
+      await streamChat(
+        message,
+        controller.signal,
+        {
+          onDelta(text) {
+            assistantMsg.content += text
+          },
+          onEvent(name, payload) {
+            const data = payload as Record<string, unknown>
+            if (name === 'doc_list') {
+              assistantMsg.content = String(data.summary ?? '')
+              assistantMsg.docList = {
+                kbId: data.kb_id == null ? null : Number(data.kb_id),
+                kbName: String(data.kb_name ?? ''),
+                documents: (data.documents as DocItem[]) ?? [],
+                summary: String(data.summary ?? ''),
+              }
+            } else if (name === 'citations') {
+              // 引用先于正文到达，直接挂到消息上即可
+              assistantMsg.citations = (data.citations as Citation[]) ?? []
             }
-          } else if (name === 'citations') {
-            // 引用先于正文到达，直接挂到消息上即可
-            assistantMsg.citations = (data.citations as Citation[]) ?? []
-          }
+          },
+          onDone() {
+            assistantMsg.streaming = false
+            isGenerating.value = false
+            controller = null
+          },
+          onError(err) {
+            assistantMsg.streaming = false
+            // 请求层已统一弹窗的错误，不再重复写进气泡
+            if (!(err instanceof ApiError)) {
+              assistantMsg.content += `\n[出错了: ${err.message}]`
+            }
+            isGenerating.value = false
+            controller = null
+          },
         },
-        onDone() {
-          assistantMsg.streaming = false
-          isGenerating.value = false
-          controller = null
-        },
-        onError(err) {
-          assistantMsg.streaming = false
-          // 请求层已统一弹窗的错误，不再重复写进气泡
-          if (!(err instanceof ApiError)) {
-            assistantMsg.content += `\n[出错了: ${err.message}]`
-          }
-          isGenerating.value = false
-          controller = null
-        },
-      },
-      { sessionId: currentSessionId.value, kbId: selectedKbId.value },
-    )
+      { sessionId: currentSessionId.value, kbId: selectedKbId.value, docIds: selectedDocIds.value },
+      )
+    } catch (err) {
+      // 请求在拿到响应前就失败了（如来源文档失效 404、服务 500）：
+      // 这里必须自己收尾，否则 isGenerating 会一直卡在 true，输入框永久禁用
+      ok = false
+      assistantMsg.streaming = false
+      if (!assistantMsg.content) {
+        messages.value = messages.value.filter((msg) => msg !== assistantMsg)
+      }
+      if (!(err instanceof ApiError)) {
+        console.error('发送消息失败', err)
+      }
+    } finally {
+      isGenerating.value = false
+      controller = null
+    }
+
+    if (!ok) return false
 
     // 标题由后端用首条用户消息生成（见 _append_message，截断 50 字）。
     // 这里本地同步一份，不必为它再请求一次列表接口。
@@ -190,6 +214,7 @@ export const useChatStore = defineStore('chat', () => {
     if (current && !current.title) {
       current.title = message.slice(0, 50)
     }
+    return true
   }
 
   /** 停止生成 */
@@ -227,6 +252,7 @@ export const useChatStore = defineStore('chat', () => {
     sessions,
     currentSessionId,
     selectedKbId,
+    selectedDocIds,
     loadSessions,
     newSession,
     selectSession,

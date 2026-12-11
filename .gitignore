@@ -21,4 +21,10 @@ Thumbs.db
 .env.*
 !.env.example
 
+# 上传的原始文件（预览还原版式用），体积大且属于运行时数据
+backend/storage/
+
+# pdf.js 的 cmaps / standard_fonts：由 postinstall 从 node_modules 同步，不入库
+frontend/public/pdfjs/
+
 .workbuddy/

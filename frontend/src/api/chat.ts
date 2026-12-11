@@ -4,7 +4,14 @@
  * - 流式对话：fetch + ReadableStream 读取 text/event-stream，支持中断
  */
 import { ElMessage } from 'element-plus'
-import { request, jsonBody, toApiError } from './request'
+import {
+  UNAUTHORIZED_CODE,
+  authHeaders,
+  jsonBody,
+  redirectToLogin,
+  request,
+  toApiError,
+} from './request'
 
 export interface ChatCallbacks {
   /** 收到一段增量文本 */
@@ -36,6 +43,8 @@ export interface Citation {
   kb_name?: string
   filename: string
   chunk_index: number
+  /** 切片起点页号（1-based）。只有 PDF 有，其它格式为 null，前端退回按段定位 */
+  page_no?: number | null
   /** 向量相似度，0~1 */
   score: number
   /** 片段内容前 200 字 */
@@ -60,7 +69,7 @@ export function listChatSessions(): Promise<ChatSession[]> {
 }
 
 export function createChatSession(
-  data: { user_id?: number; kb_id?: number | null; title?: string } = {},
+  data: { kb_id?: number | null; title?: string } = {},
 ): Promise<ChatSession> {
   return request<ChatSession>('/api/chat/sessions', {
     method: 'POST',
@@ -100,24 +109,31 @@ export function deleteChatSession(sessionId: number): Promise<void> {
  * @param message 用户输入
  * @param signal AbortController 的 signal，用于中断
  * @param callbacks 回调集合
- * @param ctx 可选的会话 ID 与知识库 ID（带上才会落库 / 声明检索范围）
+ * @param ctx 可选的会话 ID、知识库 ID 与来源文档 ID
+ *            （带上 sessionId 才会落库；docIds 非空时只在这些文档内检索）
  */
 export async function streamChat(
   message: string,
   signal: AbortSignal,
   callbacks: ChatCallbacks,
-  ctx: { sessionId?: number | null; kbId?: number | null } = {},
+  ctx: {
+    sessionId?: number | null
+    kbId?: number | null
+    docIds?: number[] | null
+  } = {},
 ): Promise<void> {
   const { onDelta, onEvent, onDone, onError } = callbacks
 
   const body: Record<string, unknown> = { message }
   if (ctx.sessionId != null) body.session_id = ctx.sessionId
   if (ctx.kbId != null) body.kb_id = ctx.kbId
+  // 空数组等价于「全部来源」，不必发给后端
+  if (ctx.docIds?.length) body.doc_ids = ctx.docIds
 
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify(body),
       signal,
     })
@@ -131,7 +147,12 @@ export async function streamChat(
         // 不是 JSON，用默认文案
       }
       const error = toApiError(response.status, errorBody)
-      ElMessage.error(error.message)
+      if (response.status === 401 && error.code === UNAUTHORIZED_CODE) {
+        // token 失效：回登录页，不再弹「请先登录」这种废话
+        redirectToLogin()
+      } else {
+        ElMessage.error(error.message)
+      }
       throw error
     }
     if (!response.body) {

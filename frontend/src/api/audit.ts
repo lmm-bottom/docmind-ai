@@ -27,8 +27,12 @@ export interface Quota {
   enforced: boolean
 }
 
-export function getQuota(userId = 1): Promise<Quota> {
-  return request<Quota>(`/api/quota?user_id=${userId}`)
+/**
+ * 当前登录用户的配额。
+ * 后端按 token 判断归属，不再接受 user_id 参数。
+ */
+export function getQuota(): Promise<Quota> {
+  return request<Quota>('/api/quota')
 }
 
 export function listAuditLogs(params: {

@@ -13,13 +13,15 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import RAG_HISTORY_TURNS
 from db import AsyncSessionLocal, get_db
+from deps import get_current_user
 from errors import BizError
-from models import ChatMessage, ChatSession, Document, KnowledgeBase
+from models import ChatMessage, ChatSession, Document, KnowledgeBase, User
+from services.access import get_readable_kb, is_admin
 from services.audit import set_current_user, track_call
 from services.embeddings import EmbeddingError
 from services.prompt import build_messages, citations_from_hits
@@ -36,9 +38,6 @@ client = AsyncOpenAI(
 )
 
 CHAT_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-
-# 无鉴权阶段的兜底用户，与 chat_sessions.create_chat_session 的 user_id 默认值一致
-DEFAULT_USER_ID = 1
 
 NO_ANSWER = "根据当前知识库中的内容，无法回答这个问题。"
 # 英文提问要用英文拒绝，否则中文提问配中文、英文提问配中文会很突兀
@@ -181,10 +180,13 @@ async def _wants_doc_list(message: str, user_id: int | None = None) -> bool:
     return any(call.function.name == "list_documents" for call in calls)
 
 
-async def _load_documents(db: AsyncSession, kb_id: int | None) -> list[dict]:
+async def _load_documents(
+    db: AsyncSession, kb_id: int | None, user: User
+) -> list[dict]:
     """取文档列表，字段与 DocumentOut 对齐。
 
-    kb_id 为 None 时跨全部知识库，额外带上 kb_name 让前端标出所属库。
+    kb_id 为 None 时跨「当前用户可见的知识库」：自己的 + 公开的，
+    再带上 kb_name 让前端标出所属库。
     """
     stmt = (
         select(Document, KnowledgeBase.name)
@@ -193,6 +195,13 @@ async def _load_documents(db: AsyncSession, kb_id: int | None) -> list[dict]:
     )
     if kb_id is not None:
         stmt = stmt.where(Document.kb_id == kb_id)
+    elif not is_admin(user):
+        stmt = stmt.where(
+            or_(
+                KnowledgeBase.owner_id == user.id,
+                KnowledgeBase.is_public.is_(True),
+            )
+        )
 
     rows = (await db.execute(stmt)).all()
     return [
@@ -218,6 +227,9 @@ class ChatRequest(BaseModel):
     # 传了 session_id 才会把本轮问答写入 chat_messages
     session_id: int | None = None
     kb_id: int | None = None
+    # 工作台里勾选的「来源文档」：只在这些文档内检索。
+    # 不传或空列表表示全部来源（与「未选知识库 = 全库」的语义一致）。
+    doc_ids: list[int] | None = None
 
 
 # ---------- 持久化辅助 ----------
@@ -267,38 +279,73 @@ async def _load_history(
     ]
 
 
+async def _readable_doc_ids(
+    db: AsyncSession, doc_ids: list[int], user: User
+) -> list[int]:
+    """校验来源文档可读性，返回去重后的 id 列表。
+
+    不能只校验「文档存在」：doc_id 也是自增的，拿别人的私有文档 id 来提问，
+    等于让检索把它里面的内容读出来，这是实打实的越权。
+    有任何一个不可读就整体 404，不做静默丢弃——静默丢会让用户以为
+    「我明明勾了这篇」，结果答案却来自别的文档。
+    """
+    if not doc_ids:
+        return []
+
+    stmt = (
+        select(Document.id)
+        .join(KnowledgeBase, KnowledgeBase.id == Document.kb_id)
+        .where(Document.id.in_(doc_ids))
+    )
+    if not is_admin(user):
+        stmt = stmt.where(
+            or_(KnowledgeBase.owner_id == user.id, KnowledgeBase.is_public.is_(True))
+        )
+    found = set((await db.execute(stmt)).scalars().all())
+
+    if any(doc_id not in found for doc_id in doc_ids):
+        raise BizError("部分来源文档不存在或无权访问", status_code=404)
+    return sorted(found)
+
+
 # ---------- 流式对话 ----------
 
 
 @router.post("/chat")
-async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
-    # 1. 校验会话，并确定使用哪个知识库
+async def chat(
+    req: ChatRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    # 1. 校验会话归属，并确定使用哪个知识库
     chat_session: ChatSession | None = None
     if req.session_id is not None:
         chat_session = await db.get(ChatSession, req.session_id)
-        if chat_session is None:
+        if chat_session is None or chat_session.user_id != user.id:
             raise BizError("会话不存在", status_code=404)
 
     kb_id = req.kb_id if req.kb_id is not None else (
         chat_session.kb_id if chat_session is not None else None
     )
-    if kb_id is not None and await db.get(KnowledgeBase, kb_id) is None:
-        raise BizError("知识库不存在", status_code=404)
+    # 能聊天就能读到该库的全部切片，所以必须按可读性校验，不能只看库是否存在
+    if kb_id is not None:
+        await get_readable_kb(db, kb_id, user)
 
-    # 审计归属：有会话取会话的 user_id，否则用兜底演示用户。
-    # 写进 contextvar 后，下游的 embedding 调用也能读到，无需层层传参。
-    user_id = chat_session.user_id if chat_session is not None else DEFAULT_USER_ID
-    set_current_user(user_id)
+    # 工作台勾选的来源文档同样要先过一遍可读性校验
+    doc_ids = await _readable_doc_ids(db, req.doc_ids or [], user)
+
+    # 审计归属：写进 contextvar 后，下游的 embedding 调用也能读到，无需层层传参
+    set_current_user(user.id)
 
     # 2. 文档列表意图：命中则直接给列表，不走检索与流式回答
-    if await _wants_doc_list(req.message, user_id):
+    if await _wants_doc_list(req.message, user.id):
         if req.session_id is not None:
             await _append_message(req.session_id, "user", req.message)
 
-        # kb_id 为 None 表示「全部知识库」，此时列出所有库的文档
+        # kb_id 为 None 表示「全部知识库」，此时列出当前用户可见的所有文档
         kb = await db.get(KnowledgeBase, kb_id) if kb_id is not None else None
         kb_name = kb.name if kb is not None else ALL_KB_NAME
-        documents = await _load_documents(db, kb_id)
+        documents = await _load_documents(db, kb_id, user)
         # 摘要跟随提问语言，否则英文提问配一句中文会显得很跳
         if has_cjk(req.message):
             summary = (
@@ -339,9 +386,19 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
         else []
     )
 
-    # 4. 检索：kb_id 为 None 时跨全部知识库；检索失败直接报错，不静默降级
+    # 4. 检索：kb_id 为 None 时跨「当前用户可见的知识库」；
+    #    admin 不限范围，普通用户限制在自己的库 + 公开库，避免搜出别人的私有内容。
     try:
-        hits = await retrieve(db, kb_id, req.message)
+        hits = await retrieve(
+            db,
+            # 勾了来源文档时，文档集合比知识库更具体，kb_id 就是冗余条件了；
+            # 两者同时传会出现「会话绑 A 库、却勾了 B 库的文档」这种自相矛盾，
+            # 结果是一条都召不回，所以这里以 doc_ids 为准。
+            None if doc_ids else kb_id,
+            req.message,
+            owner_id=None if is_admin(user) else user.id,
+            doc_ids=doc_ids,
+        )
     except EmbeddingError as exc:
         logger.exception("检索失败（kb_id=%s）", kb_id)
         raise BizError("向量检索暂不可用，请稍后重试", status_code=503) from exc
@@ -378,7 +435,7 @@ async def chat(req: ChatRequest, db: AsyncSession = Depends(get_db)):
             if citations:
                 yield _sse("citations", {"citations": citations})
             # 审计覆盖「建流 + 消费完整个流」；客户端中断会记为 failed
-            async with track_call(model=CHAT_MODEL, user_id=user_id):
+            async with track_call(model=CHAT_MODEL, user_id=user.id):
                 stream = await client.chat.completions.create(
                     model=CHAT_MODEL,
                     messages=messages,

@@ -90,6 +90,8 @@ def citations_from_hits(hits: list[ChunkHit]) -> list[dict]:
             "kb_name": hit.kb_name,
             "filename": hit.filename,
             "chunk_index": hit.chunk_index,
+            # 页码：前端点引用直接跳这一页（只有 PDF 有，其它格式为 null）
+            "page_no": hit.page_no,
             "score": round(hit.score, 4),
             "snippet": hit.content[:200],
         }

@@ -132,6 +132,9 @@ watch(
 )
 
 onMounted(async () => {
+  // 本页没有来源文档的勾选入口：把工作台留下的选择清掉，
+  // 否则从工作台切过来会莫名其妙只检索那几篇文档。
+  chat.selectedDocIds = []
   try {
     const [kbs] = await Promise.all([listKnowledgeBases(), chat.loadSessions()])
     kbList.value = kbs
@@ -267,7 +270,8 @@ onMounted(async () => {
                     <span v-if="c.kb_name" class="citation-kb">{{ c.kb_name }}</span>
                     <span class="citation-file">{{ c.filename }}</span>
                     <span class="citation-meta">
-                      片段 {{ c.chunk_index }} · 相似度 {{ scoreText(c.score) }}
+                      {{ c.page_no != null ? `第 ${c.page_no} 页` : `片段 ${c.chunk_index}` }}
+                      · 相似度 {{ scoreText(c.score) }}
                     </span>
                   </div>
                   <div class="citation-snippet">{{ c.snippet }}</div>

@@ -12,8 +12,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import get_db
+from deps import get_current_user
 from errors import BizError, Ok, success_body
-from models import ChatMessage, ChatSession, KnowledgeBase, User
+from models import ChatMessage, ChatSession, User
+from services.access import get_readable_kb
+
 router = APIRouter(prefix="/api", tags=["chat-sessions"])
 
 
@@ -21,7 +24,6 @@ router = APIRouter(prefix="/api", tags=["chat-sessions"])
 
 
 class ChatSessionCreate(BaseModel):
-    user_id: int = 1
     kb_id: int | None = None
     title: str | None = Field(default=None, max_length=255)
 
@@ -55,18 +57,32 @@ class ChatMessageOut(BaseModel):
 # ---------- 会话管理 ----------
 
 
+async def _get_own_session(
+    db: AsyncSession, session_id: int, user: User
+) -> ChatSession:
+    """取会话并校验归属。
+
+    别人的会话一律回 404 而不是 403：会话 id 是自增的，用 403 等于告诉调用方
+    「这个 id 存在」，可以被用来探测别人的数据量。
+    """
+    chat_session = await db.get(ChatSession, session_id)
+    if chat_session is None or chat_session.user_id != user.id:
+        raise BizError("会话不存在", status_code=404)
+    return chat_session
+
+
 @router.post("/chat/sessions", response_model=Ok[ChatSessionOut], status_code=201)
 async def create_chat_session(
     payload: ChatSessionCreate,
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if await db.get(User, payload.user_id) is None:
-        raise BizError("user_id 对应的用户不存在", status_code=400)
-    if payload.kb_id is not None and await db.get(KnowledgeBase, payload.kb_id) is None:
-        raise BizError("kb_id 对应的知识库不存在", status_code=400)
+    # 绑定知识库时校验可读性：否则可以把会话挂到别人的库上再借问答读内容
+    if payload.kb_id is not None:
+        await get_readable_kb(db, payload.kb_id, user)
 
     chat_session = ChatSession(
-        user_id=payload.user_id,
+        user_id=user.id,
         kb_id=payload.kb_id,
         title=payload.title,
     )
@@ -78,13 +94,14 @@ async def create_chat_session(
 
 @router.get("/chat/sessions", response_model=Ok[list[ChatSessionOut]])
 async def list_chat_sessions(
-    user_id: int | None = None,
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(ChatSession).order_by(ChatSession.id.desc())
-    if user_id is not None:
-        stmt = stmt.where(ChatSession.user_id == user_id)
-    result = await db.execute(stmt)
+    result = await db.execute(
+        select(ChatSession)
+        .where(ChatSession.user_id == user.id)
+        .order_by(ChatSession.id.desc())
+    )
     return Ok(data=result.scalars().all())
 
 
@@ -92,9 +109,12 @@ async def list_chat_sessions(
     "/chat/sessions/{session_id}/messages",
     response_model=Ok[list[ChatMessageOut]],
 )
-async def list_chat_messages(session_id: int, db: AsyncSession = Depends(get_db)):
-    if await db.get(ChatSession, session_id) is None:
-        raise BizError("会话不存在", status_code=404)
+async def list_chat_messages(
+    session_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await _get_own_session(db, session_id, user)
     result = await db.execute(
         select(ChatMessage)
         .where(ChatMessage.session_id == session_id)
@@ -107,11 +127,10 @@ async def list_chat_messages(session_id: int, db: AsyncSession = Depends(get_db)
 async def update_chat_session(
     session_id: int,
     payload: ChatSessionUpdate,
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    chat_session = await db.get(ChatSession, session_id)
-    if chat_session is None:
-        raise BizError("会话不存在", status_code=404)
+    chat_session = await _get_own_session(db, session_id, user)
 
     chat_session.title = payload.title.strip()
     await db.commit()
@@ -120,10 +139,12 @@ async def update_chat_session(
 
 
 @router.post("/chat/delete/sessions/{session_id}")
-async def delete_chat_session(session_id: int, db: AsyncSession = Depends(get_db)):
-    chat_session = await db.get(ChatSession, session_id)
-    if chat_session is None:
-        raise BizError("会话不存在", status_code=404)
+async def delete_chat_session(
+    session_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    chat_session = await _get_own_session(db, session_id, user)
 
     # chat_messages.session_id 外键是 ON DELETE CASCADE，消息随会话一起删除
     await db.delete(chat_session)

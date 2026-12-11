@@ -1,7 +1,7 @@
 """调用审计与配额查询接口（只读）
 
 当前阶段只记录、不拦截：配额超限不拒绝请求，仅供前端展示与排查。
-鉴权补齐后，user_id 应改为从登录态获取，不再接受查询参数。
+归属从登录态拿：普通用户只能看自己的日志与配额，admin 可查全部。
 """
 from datetime import datetime
 
@@ -11,14 +11,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db import get_db
-from errors import BizError, Ok
+from deps import get_current_user
+from errors import Ok
 from models import AiCallLog, User
+from services.access import is_admin
 from services.audit import count_calls_today
 
 router = APIRouter(prefix="/api", tags=["audit"])
-
-# 无鉴权阶段的兜底用户，与 chat_sessions.create_chat_session 的默认值一致
-DEFAULT_USER_ID = 1
 
 
 class AiCallLogOut(BaseModel):
@@ -50,12 +49,19 @@ async def list_audit_logs(
     status: str | None = Query(default=None, pattern="^(success|failed)$"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """按时间倒序返回调用日志，可按用户与状态筛选。"""
+    """按时间倒序返回调用日志。
+
+    普通用户强制只看自己的（传了别人的 user_id 也无效），admin 可按用户筛选。
+    """
     stmt = select(AiCallLog).order_by(AiCallLog.id.desc())
-    if user_id is not None:
-        stmt = stmt.where(AiCallLog.user_id == user_id)
+    if is_admin(user):
+        if user_id is not None:
+            stmt = stmt.where(AiCallLog.user_id == user_id)
+    else:
+        stmt = stmt.where(AiCallLog.user_id == user.id)
     if status is not None:
         stmt = stmt.where(AiCallLog.status == status)
     stmt = stmt.offset(offset).limit(limit)
@@ -65,18 +71,14 @@ async def list_audit_logs(
 
 @router.get("/quota", response_model=Ok[QuotaOut])
 async def get_quota(
-    user_id: int = DEFAULT_USER_ID,
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """今日已用调用次数与配额上限。仅统计成功的调用。"""
-    user = await db.get(User, user_id)
-    if user is None:
-        raise BizError("用户不存在", status_code=404)
-
-    used = await count_calls_today(db, user_id)
+    used = await count_calls_today(db, user.id)
     return Ok(
         data=QuotaOut(
-            user_id=user_id,
+            user_id=user.id,
             daily_quota=user.daily_quota,
             used_today=used,
             remaining=max(user.daily_quota - used, 0),
